@@ -1,0 +1,156 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { buildUtf8BomCsv } from '../../common/utils/csv.util';
+import { buildThaiDateRangeFilter } from '../../common/utils/date-range.util';
+import { QueryAuditLogsDto } from './dto/audit.dto';
+
+export interface AuditLogInput {
+  caseId?: string;
+  actorId: string;
+  action: string;
+  before?: unknown;
+  after?: unknown;
+  ipAddress?: string;
+}
+
+@Injectable()
+export class AuditService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async record(input: AuditLogInput): Promise<void> {
+    await this.prisma.auditLog.create({
+      data: {
+        caseId: input.caseId ?? null,
+        actorId: input.actorId,
+        action: input.action,
+        beforeJson:
+          input.before !== undefined ? JSON.stringify(input.before) : null,
+        afterJson:
+          input.after !== undefined ? JSON.stringify(input.after) : null,
+        ipAddress: input.ipAddress ?? null,
+      },
+    });
+  }
+
+  private buildWhere(query: QueryAuditLogsDto) {
+    const where: Record<string, unknown> = {};
+    if (query.action?.trim()) {
+      where.action = query.action.trim();
+    }
+
+    const createdAtRange = buildThaiDateRangeFilter(
+      query.dateFrom,
+      query.dateTo,
+    );
+    if (createdAtRange) {
+      where.createdAt = createdAtRange;
+    }
+
+    if (query.search?.trim()) {
+      const term = query.search.trim();
+      where.OR = [
+        { action: { contains: term } },
+        { ipAddress: { contains: term } },
+        { actor: { officerCode: { contains: term } } },
+        { actor: { fullName: { contains: term } } },
+        { case: { caseNumber: { contains: term } } },
+      ];
+    }
+
+    return where;
+  }
+
+  async findAll(query: QueryAuditLogsDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const skip = (page - 1) * limit;
+    const where = this.buildWhere(query);
+
+    const [items, total, distinctActions] = await Promise.all([
+      this.prisma.auditLog.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          actor: {
+            select: {
+              id: true,
+              officerCode: true,
+              rank: true,
+              fullName: true,
+              role: true,
+            },
+          },
+          case: {
+            select: { id: true, caseNumber: true },
+          },
+        },
+      }),
+      this.prisma.auditLog.count({ where }),
+      this.prisma.auditLog.findMany({
+        distinct: ['action'],
+        select: { action: true },
+        orderBy: { action: 'asc' },
+      }),
+    ]);
+
+    return {
+      items,
+      actions: distinctActions.map((a) => a.action),
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
+  }
+
+  async exportCsv(query: QueryAuditLogsDto): Promise<string> {
+    const where = this.buildWhere(query);
+    const items = await this.prisma.auditLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 2000,
+      include: {
+        actor: {
+          select: {
+            officerCode: true,
+            rank: true,
+            fullName: true,
+            role: true,
+          },
+        },
+        case: {
+          select: { caseNumber: true },
+        },
+      },
+    });
+
+    return buildUtf8BomCsv(
+      [
+        'วันเวลา (ISO)',
+        'การกระทำ (Action)',
+        'รหัสเจ้าหน้าที่',
+        'ผู้ดำเนินการ',
+        'บทบาท',
+        'เลขที่สำนวน',
+        'IP Address',
+        'ข้อมูลก่อนแก้ไข',
+        'ข้อมูลหลังแก้ไข',
+      ],
+      items.map((item) => [
+        item.createdAt.toISOString(),
+        item.action,
+        item.actor.officerCode,
+        `${item.actor.rank} ${item.actor.fullName}`,
+        item.actor.role,
+        item.case?.caseNumber ?? '',
+        item.ipAddress ?? '',
+        item.beforeJson ?? '',
+        item.afterJson ?? '',
+      ]),
+    );
+  }
+}

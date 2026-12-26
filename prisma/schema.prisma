@@ -1,0 +1,239 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model PoliceStation {
+  id        String            @id @default(uuid())
+  code      String            @unique
+  name      String
+  province  String
+  createdAt DateTime          @default(now())
+  users     User[]
+  cases     FineCase[]
+  sequences StationSequence[]
+}
+
+model StationSequence {
+  id        String        @id @default(uuid())
+  stationId String
+  station   PoliceStation @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  thaiYear  Int
+  lastSeq   Int           @default(0)
+
+  @@unique([stationId, thaiYear])
+}
+
+model OffenseCatalog {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  title       String
+  lawSection  String
+  defaultFine Float
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model User {
+  id           String         @id @default(uuid())
+  officerCode  String         @unique
+  passwordHash String
+  fullName     String
+  rank         String
+  role         String         // OFFICER | SUPERVISOR | COMMANDER | FINANCE | ADMIN
+  stationId    String
+  station      PoliceStation  @relation(fields: [stationId], references: [id])
+  isActive     Boolean        @default(true)
+  tokenVersion Int            @default(0)
+  createdAt    DateTime       @default(now())
+  cases             FineCase[]
+  returnedRevisions FineCase[]                @relation("RevisionReturnedBy")
+  documents         CaseDocument[]
+  evidences         CaseEvidence[]
+  payments          PaymentRecord[]
+  approvals         ProsecutionApprovalStep[]
+  auditLogs         AuditLog[]
+  refreshTokens     RefreshToken[]
+}
+
+model FineCase {
+  id                String          @id @default(uuid())
+  caseNumber        String          @unique
+  ptmTicketNo       String?
+  ticketType        String          // ON_SITE | POSTAL_CAMERA
+  offenseCode       String
+  offenseTitle      String
+  offenseLawSection String
+  licensePlate      String
+  vehicleType       String          @default("รถยนต์ส่วนบุคคล")
+  incidentAt        DateTime
+  location          String
+  fineAmount        Float
+  status                 String          @default("DRAFT") // DRAFT | NOTICE_ISSUED | EXPLANATION_RECEIVED | RETURNED_FOR_REVISION | ORDER_ISSUED | INSTALLMENT_ACTIVE | PENDING_PROSECUTION_APPROVAL | PAID_CLOSED | DISMISSED | REFERRED_PROSECUTOR
+  noticeIssuedAt         DateTime?
+  explanationDueAt       DateTime?
+  explanationText        String?
+  explanationAt          DateTime?
+  orderIssuedAt            DateTime?
+  paymentDueAt             DateTime?
+  prescriptionDueAt        DateTime?
+  dismissReason            String?
+  installmentRequestNote   String?
+  installmentRequestMonths Int?
+  installmentRequestStatus String?          // PENDING | APPROVED | REJECTED
+  installmentDecisionNote  String?
+  revisionReason           String?
+  revisionReturnedAt     DateTime?
+  revisionReturnedById   String?
+  revisionReturnedBy     User?           @relation("RevisionReturnedBy", fields: [revisionReturnedById], references: [id])
+  revisionPreviousStatus String?
+  prosecutorRefNo        String?
+  prosecutorNotes   String?
+  referredAt        DateTime?
+  stationId         String
+  station           PoliceStation   @relation(fields: [stationId], references: [id])
+  officerId         String
+  officer           User            @relation(fields: [officerId], references: [id])
+  accused           AccusedPerson?
+  documents         CaseDocument[]
+  evidences         CaseEvidence[]
+  payments          PaymentRecord[]
+  installments      InstallmentSchedule[]
+  approvalSteps     ProsecutionApprovalStep[]
+  auditLogs         AuditLog[]
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([stationId, status])
+  @@index([licensePlate])
+  @@index([ptmTicketNo])
+}
+
+model AccusedPerson {
+  id                  String   @id @default(uuid())
+  caseId              String   @unique
+  case                FineCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  nationalIdMasked    String
+  nationalIdEncrypted String
+  fullName            String
+  address             String
+  phone               String?
+}
+
+model CaseDocument {
+  id               String   @id @default(uuid())
+  caseId           String
+  case             FineCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  docType          String   // PHN_1 | PHN_2_1 | EXPLANATION_RECEIPT | PROSECUTION_SUMMARY
+  docNumber        String   @unique
+  version          Int      @default(1)
+  verificationCode String?  @unique
+  payloadJson      String
+  issuedById       String
+  issuedBy         User     @relation(fields: [issuedById], references: [id])
+  issuedAt         DateTime @default(now())
+}
+
+model CaseEvidence {
+  id           String    @id @default(uuid())
+  caseId       String
+  case         FineCase  @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  fileName     String    @unique
+  originalName String
+  mimeType     String
+  fileSize     Int
+  caption      String?
+  capturedAt   DateTime?
+  source       String    @default("OFFICER") // OFFICER | CITIZEN_EXPLANATION
+  uploadedById String
+  uploadedBy   User      @relation(fields: [uploadedById], references: [id])
+  uploadedAt   DateTime  @default(now())
+
+  @@index([caseId, uploadedAt])
+}
+
+model InstallmentSchedule {
+  id            String    @id @default(uuid())
+  caseId        String
+  case          FineCase  @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  installmentNo Int
+  amount        Float
+  dueDate       DateTime
+  status        String    @default("PENDING") // PENDING | PAID
+  paidAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@unique([caseId, installmentNo])
+  @@index([caseId, status])
+}
+
+model ProsecutionApprovalStep {
+  id           String    @id @default(uuid())
+  caseId       String
+  case         FineCase  @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  round        Int       @default(1)
+  stepOrder    Int       // 1 = OFFICER, 2 = SUPERVISOR, 3 = COMMANDER
+  requiredRole String    // OFFICER | SUPERVISOR | COMMANDER
+  stepTitle    String
+  status       String    // WAITING | PENDING | APPROVED | REJECTED
+  comment      String?
+  decidedById  String?
+  decidedBy    User?     @relation(fields: [decidedById], references: [id])
+  decidedAt    DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@unique([caseId, round, stepOrder])
+  @@index([caseId, round])
+}
+
+model PaymentRecord {
+  id                      String    @id @default(uuid())
+  caseId                  String
+  case                    FineCase  @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  paymentType             String    // FULL | INSTALLMENT
+  installmentNo           Int       @default(1)
+  totalInstallments       Int       @default(1)
+  amount                  Float
+  status                  String    @default("PAID") // PAID | SCHEDULED
+  referenceNo             String
+  receiptVerificationCode String?   @unique
+  note                    String?
+  recordedById            String
+  recordedBy              User      @relation(fields: [recordedById], references: [id])
+  paidAt                  DateTime  @default(now())
+  createdAt               DateTime  @default(now())
+}
+
+model AuditLog {
+  id         String    @id @default(uuid())
+  caseId     String?
+  case       FineCase? @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  actorId    String
+  actor      User      @relation(fields: [actorId], references: [id])
+  action     String
+  beforeJson String?
+  afterJson  String?
+  ipAddress  String?
+  createdAt  DateTime  @default(now())
+
+  @@index([caseId, createdAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid())
+  tokenHash String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  revokedAt DateTime?
+  userAgent String?
+  ipAddress String?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, revokedAt])
+}

@@ -1,0 +1,482 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { decryptPii } from '../../common/utils/pii-crypto.util';
+import {
+  MAX_IMAGES_PER_CASE,
+  UploadedImageFile,
+  validateEvidenceImage,
+} from '../../common/utils/image-upload.util';
+import { EvidenceStorageService } from '../../common/storage/storage.adapter';
+import { CaseStatus } from '../../common/constants/domain.constants';
+import { assertValidTransition } from '../cases/case-state-machine';
+import {
+  CitizenExplanationDto,
+  CitizenInstallmentRequestDto,
+  CitizenLookupDto,
+} from './dto/citizen.dto';
+
+interface CitizenTokenPayload {
+  scope: 'CITIZEN_CASE';
+  caseId: string;
+}
+
+@Injectable()
+export class CitizenService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwtService: JwtService,
+    private readonly auditService: AuditService,
+    private readonly storage: EvidenceStorageService,
+  ) {}
+
+  private safeEqual(a: string, b: string): boolean {
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  private async verifyCitizenToken(
+    authHeader: string | undefined,
+    expectedCaseId: string,
+  ): Promise<void> {
+    if (!authHeader?.startsWith('Bearer ')) {
+      throw new UnauthorizedException('กรุณายืนยันตัวตนประชาชนก่อนดำเนินการ');
+    }
+    const token = authHeader.slice(7).trim();
+    try {
+      const payload = await this.jwtService.verifyAsync<CitizenTokenPayload>(
+        token,
+      );
+      if (
+        payload.scope !== 'CITIZEN_CASE' ||
+        payload.caseId !== expectedCaseId
+      ) {
+        throw new UnauthorizedException('โทเค็นไม่ตรงกับสำนวนที่ระบุ');
+      }
+    } catch {
+      throw new UnauthorizedException(
+        'เซสชันการตรวจสอบหมดอายุหรือไม่ถูกต้อง กรุณาค้นหาใหม่อีกครั้ง',
+      );
+    }
+  }
+
+  private async formatCitizenCase(caseId: string) {
+    const fineCase = await this.prisma.fineCase.findUnique({
+      where: { id: caseId },
+      include: {
+        station: { select: { name: true, province: true, code: true } },
+        accused: { select: { fullName: true, nationalIdMasked: true } },
+        documents: {
+          orderBy: { issuedAt: 'desc' },
+          select: {
+            id: true,
+            docType: true,
+            docNumber: true,
+            version: true,
+            verificationCode: true,
+            issuedAt: true,
+          },
+        },
+        payments: {
+          orderBy: { paidAt: 'desc' },
+          select: {
+            id: true,
+            amount: true,
+            paymentType: true,
+            installmentNo: true,
+            totalInstallments: true,
+            referenceNo: true,
+            receiptVerificationCode: true,
+            paidAt: true,
+            recordedBy: { select: { rank: true, fullName: true } },
+          },
+        },
+        installments: {
+          orderBy: { installmentNo: 'asc' },
+          select: {
+            id: true,
+            installmentNo: true,
+            dueDate: true,
+            amount: true,
+            status: true,
+            paidAt: true,
+          },
+        },
+        evidences: {
+          where: { source: 'CITIZEN_EXPLANATION' },
+          orderBy: { uploadedAt: 'desc' },
+          select: {
+            id: true,
+            originalName: true,
+            caption: true,
+            uploadedAt: true,
+            source: true,
+          },
+        },
+      },
+    });
+
+    if (!fineCase) {
+      throw new NotFoundException('ไม่พบข้อมูลสำนวน');
+    }
+
+    const paidTotal = fineCase.payments.reduce((s, p) => s + p.amount, 0);
+
+    return {
+      id: fineCase.id,
+      caseNumber: fineCase.caseNumber,
+      ptmTicketNo: fineCase.ptmTicketNo,
+      offenseTitle: fineCase.offenseTitle,
+      offenseLawSection: fineCase.offenseLawSection,
+      licensePlate: fineCase.licensePlate,
+      incidentAt: fineCase.incidentAt,
+      prescriptionDueAt: fineCase.prescriptionDueAt,
+      location: fineCase.location,
+      fineAmount: fineCase.fineAmount,
+      paidTotal,
+      remainingFine: Math.max(0, fineCase.fineAmount - paidTotal),
+      status: fineCase.status,
+      explanationDueAt: fineCase.explanationDueAt,
+      explanationText: fineCase.explanationText,
+      explanationAt: fineCase.explanationAt,
+      paymentDueAt: fineCase.paymentDueAt,
+      installmentRequestMonths: fineCase.installmentRequestMonths,
+      installmentRequestStatus: fineCase.installmentRequestStatus,
+      installmentRequestNote: fineCase.installmentRequestNote,
+      installmentDecisionNote: fineCase.installmentDecisionNote,
+      station: fineCase.station,
+      accused: fineCase.accused,
+      documents: fineCase.documents,
+      payments: fineCase.payments,
+      installments: fineCase.installments,
+      citizenEvidences: fineCase.evidences,
+      promptPayPayload: `PINAI-FINE|${fineCase.caseNumber}|${Math.max(0, fineCase.fineAmount - paidTotal)}`,
+    };
+  }
+
+  async lookup(dto: CitizenLookupDto) {
+    const ref = dto.referenceNo.trim();
+    const fineCase = await this.prisma.fineCase.findFirst({
+      where: {
+        OR: [{ caseNumber: ref }, { ptmTicketNo: ref }],
+      },
+      include: { accused: true },
+    });
+
+    if (!fineCase || !fineCase.accused || fineCase.status === CaseStatus.DRAFT) {
+      throw new UnauthorizedException(
+        'ไม่พบข้อมูลสำนวน หรือเลขประจำตัวประชาชนไม่ตรงกับข้อมูลในระบบ',
+      );
+    }
+
+    let decryptedId = '';
+    try {
+      decryptedId = decryptPii(fineCase.accused.nationalIdEncrypted);
+    } catch {
+      throw new UnauthorizedException('ไม่สามารถตรวจสอบข้อมูลประจำตัวได้');
+    }
+
+    if (!this.safeEqual(decryptedId, dto.nationalId.trim())) {
+      throw new UnauthorizedException(
+        'ไม่พบข้อมูลสำนวน หรือเลขประจำตัวประชาชนไม่ตรงกับข้อมูลในระบบ',
+      );
+    }
+
+    const citizenToken = await this.jwtService.signAsync(
+      { scope: 'CITIZEN_CASE', caseId: fineCase.id } satisfies CitizenTokenPayload,
+      { expiresIn: '30m' },
+    );
+
+    return {
+      citizenToken,
+      case: await this.formatCitizenCase(fineCase.id),
+    };
+  }
+
+  async submitExplanation(
+    caseId: string,
+    dto: CitizenExplanationDto,
+    authHeader: string | undefined,
+    ipAddress?: string,
+  ) {
+    await this.verifyCitizenToken(authHeader, caseId);
+
+    const fineCase = await this.prisma.fineCase.findUnique({
+      where: { id: caseId },
+    });
+    if (!fineCase) {
+      throw new NotFoundException('ไม่พบข้อมูลสำนวน');
+    }
+
+    if (fineCase.status !== CaseStatus.NOTICE_ISSUED) {
+      throw new BadRequestException(
+        'สามารถยื่นคำชี้แจงออนไลน์ได้เฉพาะสำนวนสถานะออกหนังสือแจ้งข้อกล่าวหา (พหน.1) เท่านั้น',
+      );
+    }
+    assertValidTransition(fineCase.status, CaseStatus.EXPLANATION_RECEIVED);
+
+    await this.prisma.fineCase.update({
+      where: { id: caseId },
+      data: {
+        status: CaseStatus.EXPLANATION_RECEIVED,
+        explanationText: dto.explanationText.trim(),
+        explanationAt: new Date(),
+      },
+    });
+
+    await this.auditService.record({
+      caseId,
+      actorId: fineCase.officerId,
+      action: 'CITIZEN_EXPLANATION_SUBMITTED',
+      before: { status: fineCase.status },
+      after: {
+        status: CaseStatus.EXPLANATION_RECEIVED,
+        source: 'CITIZEN_PORTAL',
+      },
+      ipAddress,
+    });
+
+    return this.formatCitizenCase(caseId);
+  }
+
+  async requestInstallment(
+    caseId: string,
+    dto: CitizenInstallmentRequestDto,
+    authHeader: string | undefined,
+    ipAddress?: string,
+  ) {
+    await this.verifyCitizenToken(authHeader, caseId);
+
+    const fineCase = await this.prisma.fineCase.findUnique({
+      where: { id: caseId },
+    });
+    if (!fineCase) {
+      throw new NotFoundException('ไม่พบข้อมูลสำนวน');
+    }
+
+    if (fineCase.status !== CaseStatus.ORDER_ISSUED) {
+      throw new BadRequestException(
+        'สามารถยื่นคำร้องขอผ่อนชำระได้เฉพาะสำนวนที่ออกคำสั่งปรับ พหน.2-1 แล้วเท่านั้น',
+      );
+    }
+
+    if (fineCase.installmentRequestStatus === 'APPROVED') {
+      throw new BadRequestException('สำนวนนี้ได้รับอนุมัติแผนผ่อนชำระแล้ว');
+    }
+
+    const note = `ขอผ่อนชำระ ${dto.requestedMonths} งวด — เหตุผล: ${dto.reason.trim()}`;
+
+    await this.prisma.fineCase.update({
+      where: { id: caseId },
+      data: {
+        installmentRequestNote: note,
+        installmentRequestMonths: dto.requestedMonths,
+        installmentRequestStatus: 'PENDING',
+        installmentDecisionNote: null,
+      },
+    });
+
+    await this.auditService.record({
+      caseId,
+      actorId: fineCase.officerId,
+      action: 'CITIZEN_INSTALLMENT_REQUESTED',
+      after: {
+        source: 'CITIZEN_PORTAL',
+        requestedMonths: dto.requestedMonths,
+        reason: dto.reason.trim(),
+      },
+      ipAddress,
+    });
+
+    return this.formatCitizenCase(caseId);
+  }
+
+  async uploadExplanationEvidences(
+    caseId: string,
+    files: UploadedImageFile[],
+    caption: unknown,
+    authHeader: string | undefined,
+    ipAddress?: string,
+  ) {
+    const normalizedCaption = Array.isArray(caption)
+      ? typeof caption[0] === 'string'
+        ? caption[0]
+        : undefined
+      : typeof caption === 'string'
+        ? caption
+        : undefined;
+    await this.verifyCitizenToken(authHeader, caseId);
+
+    const fineCase = await this.prisma.fineCase.findUnique({
+      where: { id: caseId },
+      include: {
+        evidences: { select: { id: true, source: true } },
+      },
+    });
+    if (!fineCase) {
+      throw new NotFoundException('ไม่พบข้อมูลสำนวน');
+    }
+
+    if (
+      fineCase.status !== CaseStatus.NOTICE_ISSUED &&
+      fineCase.status !== CaseStatus.EXPLANATION_RECEIVED
+    ) {
+      throw new BadRequestException(
+        'สามารถแนบหลักฐานประกอบคำชี้แจงได้เฉพาะช่วงรอคำชี้แจงหรือหลังยื่นคำชี้แจงแล้วเท่านั้น',
+      );
+    }
+
+    if (!files || files.length === 0) {
+      throw new BadRequestException('กรุณาเลือกรูปภาพหลักฐานอย่างน้อย 1 รูป');
+    }
+
+    const citizenCount = fineCase.evidences.filter(
+      (e) => e.source === 'CITIZEN_EXPLANATION',
+    ).length;
+    if (citizenCount + files.length > 3) {
+      throw new BadRequestException(
+        `ประชาชนแนบรูปภาพประกอบคำชี้แจงได้สูงสุด 3 รูป (ปัจจุบันแนบแล้ว ${citizenCount} รูป)`,
+      );
+    }
+    if (fineCase.evidences.length + files.length > MAX_IMAGES_PER_CASE) {
+      throw new BadRequestException(
+        `จำนวนรูปภาพรวมในสำนวนเกินขีดจำกัด (${MAX_IMAGES_PER_CASE} รูป)`,
+      );
+    }
+
+    const validated = files.map((file) => ({
+      file,
+      meta: validateEvidenceImage(file),
+    }));
+
+    const savedFileNames: string[] = [];
+    try {
+      for (const item of validated) {
+        const fileName = await this.storage.save(
+          item.file.buffer,
+          item.meta.ext,
+          item.meta.mimeType,
+        );
+        savedFileNames.push(fileName);
+        await this.prisma.caseEvidence.create({
+          data: {
+            caseId,
+            fileName,
+            originalName: item.meta.safeOriginalName,
+            mimeType: item.meta.mimeType,
+            fileSize: item.file.size,
+            caption:
+              normalizedCaption?.trim() ||
+              'หลักฐานประกอบคำชี้แจงจากผู้ถูกกล่าวหา',
+            source: 'CITIZEN_EXPLANATION',
+            uploadedById: fineCase.officerId,
+          },
+        });
+      }
+
+      await this.auditService.record({
+        caseId,
+        actorId: fineCase.officerId,
+        action: 'CITIZEN_EVIDENCE_UPLOADED',
+        after: {
+          source: 'CITIZEN_PORTAL',
+          count: validated.length,
+        },
+        ipAddress,
+      });
+
+      return this.formatCitizenCase(caseId);
+    } catch (err) {
+      await Promise.all(savedFileNames.map((f) => this.storage.delete(f)));
+      throw err;
+    }
+  }
+
+  async verifyDocument(code: string) {
+    const normalized = code.trim().toUpperCase();
+    const doc = await this.prisma.caseDocument.findUnique({
+      where: { verificationCode: normalized },
+      include: {
+        case: {
+          select: {
+            caseNumber: true,
+            status: true,
+            fineAmount: true,
+            licensePlate: true,
+            station: { select: { name: true, province: true } },
+          },
+        },
+        issuedBy: { select: { rank: true, fullName: true } },
+      },
+    });
+
+    if (doc) {
+      return {
+        valid: true,
+        verificationCode: doc.verificationCode,
+        docType: doc.docType,
+        docNumber: doc.docNumber,
+        version: doc.version,
+        issuedAt: doc.issuedAt,
+        issuedBy: `${doc.issuedBy.rank} ${doc.issuedBy.fullName}`,
+        caseNumber: doc.case.caseNumber,
+        caseStatus: doc.case.status,
+        licensePlate: doc.case.licensePlate,
+        fineAmount: doc.case.fineAmount,
+        stationName: doc.case.station.name,
+        province: doc.case.station.province,
+      };
+    }
+
+    const payment = await this.prisma.paymentRecord.findUnique({
+      where: { receiptVerificationCode: normalized },
+      include: {
+        case: {
+          select: {
+            caseNumber: true,
+            status: true,
+            fineAmount: true,
+            licensePlate: true,
+            station: { select: { name: true, province: true } },
+          },
+        },
+        recordedBy: { select: { rank: true, fullName: true } },
+      },
+    });
+
+    if (payment) {
+      return {
+        valid: true,
+        verificationCode: payment.receiptVerificationCode,
+        docType: 'PAYMENT_RECEIPT',
+        docNumber: payment.referenceNo,
+        version: payment.installmentNo,
+        issuedAt: payment.paidAt,
+        issuedBy: `${payment.recordedBy.rank} ${payment.recordedBy.fullName}`,
+        caseNumber: payment.case.caseNumber,
+        caseStatus: payment.case.status,
+        licensePlate: payment.case.licensePlate,
+        fineAmount: payment.case.fineAmount,
+        paidAmount: payment.amount,
+        paymentType: payment.paymentType,
+        installmentNo: payment.installmentNo,
+        totalInstallments: payment.totalInstallments,
+        stationName: payment.case.station.name,
+        province: payment.case.station.province,
+      };
+    }
+
+    throw new NotFoundException(
+      'ไม่พบรหัสยืนยันเอกสารหรือใบเสร็จนี้ในระบบ กรุณาตรวจสอบความถูกต้องของ QR Code',
+    );
+  }
+}
