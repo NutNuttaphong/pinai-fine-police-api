@@ -2,11 +2,15 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildUtf8BomCsv } from '../../common/utils/csv.util';
 import { buildThaiDateRangeFilter } from '../../common/utils/date-range.util';
+import {
+  AuthUserPayload,
+  UserRole,
+} from '../../common/constants/domain.constants';
 import { QueryAuditLogsDto } from './dto/audit.dto';
 
 export interface AuditLogInput {
   caseId?: string;
-  actorId: string;
+  actorId?: string | null;
   action: string;
   before?: unknown;
   after?: unknown;
@@ -21,7 +25,7 @@ export class AuditService {
     await this.prisma.auditLog.create({
       data: {
         caseId: input.caseId ?? null,
-        actorId: input.actorId,
+        actorId: input.actorId ?? null,
         action: input.action,
         beforeJson:
           input.before !== undefined ? JSON.stringify(input.before) : null,
@@ -32,10 +36,20 @@ export class AuditService {
     });
   }
 
-  private buildWhere(query: QueryAuditLogsDto) {
-    const where: Record<string, unknown> = {};
+  private buildWhere(query: QueryAuditLogsDto, user?: AuthUserPayload) {
+    const andClauses: Array<Record<string, unknown>> = [];
+
+    if (user && user.role !== UserRole.ADMIN) {
+      andClauses.push({
+        OR: [
+          { actor: { stationId: user.stationId } },
+          { case: { stationId: user.stationId } },
+        ],
+      });
+    }
+
     if (query.action?.trim()) {
-      where.action = query.action.trim();
+      andClauses.push({ action: query.action.trim() });
     }
 
     const createdAtRange = buildThaiDateRangeFilter(
@@ -43,28 +57,30 @@ export class AuditService {
       query.dateTo,
     );
     if (createdAtRange) {
-      where.createdAt = createdAtRange;
+      andClauses.push({ createdAt: createdAtRange });
     }
 
     if (query.search?.trim()) {
       const term = query.search.trim();
-      where.OR = [
-        { action: { contains: term } },
-        { ipAddress: { contains: term } },
-        { actor: { officerCode: { contains: term } } },
-        { actor: { fullName: { contains: term } } },
-        { case: { caseNumber: { contains: term } } },
-      ];
+      andClauses.push({
+        OR: [
+          { action: { contains: term } },
+          { ipAddress: { contains: term } },
+          { actor: { officerCode: { contains: term } } },
+          { actor: { fullName: { contains: term } } },
+          { case: { caseNumber: { contains: term } } },
+        ],
+      });
     }
 
-    return where;
+    return andClauses.length > 0 ? { AND: andClauses } : {};
   }
 
-  async findAll(query: QueryAuditLogsDto) {
+  async findAll(query: QueryAuditLogsDto, user?: AuthUserPayload) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const skip = (page - 1) * limit;
-    const where = this.buildWhere(query);
+    const where = this.buildWhere(query, user);
 
     const [items, total, distinctActions] = await Promise.all([
       this.prisma.auditLog.findMany({
@@ -107,8 +123,11 @@ export class AuditService {
     };
   }
 
-  async exportCsv(query: QueryAuditLogsDto): Promise<string> {
-    const where = this.buildWhere(query);
+  async exportCsv(
+    query: QueryAuditLogsDto,
+    user?: AuthUserPayload,
+  ): Promise<string> {
+    const where = this.buildWhere(query, user);
     const items = await this.prisma.auditLog.findMany({
       where,
       orderBy: { createdAt: 'desc' },
@@ -143,9 +162,11 @@ export class AuditService {
       items.map((item) => [
         item.createdAt.toISOString(),
         item.action,
-        item.actor.officerCode,
-        `${item.actor.rank} ${item.actor.fullName}`,
-        item.actor.role,
+        item.actor?.officerCode ?? 'CITIZEN-PORTAL',
+        item.actor
+          ? `${item.actor.rank} ${item.actor.fullName}`
+          : 'ประชาชนผู้ถูกกล่าวหา (Citizen Portal)',
+        item.actor?.role ?? 'CITIZEN',
         item.case?.caseNumber ?? '',
         item.ipAddress ?? '',
         item.beforeJson ?? '',

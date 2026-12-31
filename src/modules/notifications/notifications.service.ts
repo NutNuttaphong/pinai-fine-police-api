@@ -31,7 +31,7 @@ export class NotificationsService {
     const soonThreshold = new Date(now.getTime() + 7 * 86400000);
     const items: NotificationItem[] = [];
 
-    if (user.role === UserRole.OFFICER || user.role === UserRole.ADMIN) {
+    if (user.role === UserRole.OFFICER) {
       const returned = await this.prisma.fineCase.findMany({
         where: { ...stationFilter, status: CaseStatus.RETURNED_FOR_REVISION },
         orderBy: { updatedAt: 'desc' },
@@ -145,7 +145,7 @@ export class NotificationsService {
 
       const explanations = await this.prisma.fineCase.findMany({
         where: { ...stationFilter, status: CaseStatus.EXPLANATION_RECEIVED },
-        orderBy: { explanationAt: 'desc' },
+        orderBy: { updatedAt: 'desc' },
         take: 6,
         select: {
           id: true,
@@ -163,7 +163,40 @@ export class NotificationsService {
           title: `รับคำชี้แจงแล้ว รอพิจารณา (${c.caseNumber})`,
           description: `ทะเบียน ${c.licensePlate} — พิจารณาออก พหน.2-1 หรือสั่งยุติเรื่อง`,
           severity: 'MEDIUM',
-          createdAt: (c.explanationAt ?? c.updatedAt).toISOString(),
+          createdAt: c.updatedAt.toISOString(),
+        });
+      }
+
+      const resubmittedCutoff = new Date(now.getTime() - 72 * 3600000);
+      const resubmittedLogs = await this.prisma.auditLog.findMany({
+        where: {
+          action: 'CASE_REVISION_RESUBMITTED',
+          createdAt: { gte: resubmittedCutoff },
+          case: {
+            ...stationFilter,
+            status: {
+              in: [CaseStatus.NOTICE_ISSUED, CaseStatus.EXPLANATION_RECEIVED],
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 5,
+        include: {
+          case: {
+            select: { id: true, caseNumber: true, licensePlate: true },
+          },
+        },
+      });
+      for (const log of resubmittedLogs) {
+        if (!log.case) continue;
+        items.push({
+          id: `resub-${log.id}`,
+          caseId: log.case.id,
+          caseNumber: log.case.caseNumber,
+          title: `แก้ไขสำนวนและส่งพิจารณาใหม่แล้ว (${log.case.caseNumber})`,
+          description: `ทะเบียน ${log.case.licensePlate} — เจ้าหน้าที่ปรับปรุงตามข้อสั่งการเรียบร้อยแล้ว`,
+          severity: 'HIGH',
+          createdAt: log.createdAt.toISOString(),
         });
       }
 
@@ -253,7 +286,7 @@ export class NotificationsService {
       }
     }
 
-    if (user.role === UserRole.FINANCE || user.role === UserRole.ADMIN) {
+    if (user.role === UserRole.FINANCE) {
       const overdue = await this.prisma.fineCase.findMany({
         where: {
           ...stationFilter,
@@ -287,7 +320,7 @@ export class NotificationsService {
     if (
       user.role === UserRole.OFFICER ||
       user.role === UserRole.SUPERVISOR ||
-      user.role === UserRole.ADMIN
+      user.role === UserRole.COMMANDER
     ) {
       const prescriptionThreshold = new Date(now.getTime() + 30 * 86400000);
       const expiringPrescription = await this.prisma.fineCase.findMany({
@@ -297,6 +330,7 @@ export class NotificationsService {
             notIn: [
               CaseStatus.PAID_CLOSED,
               CaseStatus.DISMISSED,
+              CaseStatus.CANCELLED,
               CaseStatus.REFERRED_PROSECUTOR,
             ],
           },

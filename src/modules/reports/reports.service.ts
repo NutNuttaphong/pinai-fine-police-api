@@ -57,7 +57,10 @@ export class ReportsService {
         }),
         this.prisma.fineCase.groupBy({
           by: ['offenseCode', 'offenseTitle'],
-          where: caseWhere,
+          where: {
+            ...caseWhere,
+            status: { notIn: [CaseStatus.CANCELLED, CaseStatus.DISMISSED] },
+          },
           _count: { _all: true },
           _sum: { fineAmount: true },
           orderBy: { _count: { offenseCode: 'desc' } },
@@ -69,11 +72,15 @@ export class ReportsService {
         }),
       ]);
 
-    // Aggregate collected payments in the database per station (never load all payment rows into RAM)
+    const paidAtRange = buildThaiDateRangeFilter(query.dateFrom, query.dateTo);
+    // Aggregate collected payments in the database per station (reconciled by actual paidAt date range)
     const stationPaymentAggs = await Promise.all(
       stations.map(async (st) => {
         const agg = await this.prisma.paymentRecord.aggregate({
-          where: { case: { ...caseWhere, stationId: st.id } },
+          where: {
+            case: { stationId: st.id },
+            ...(paidAtRange ? { paidAt: paidAtRange } : {}),
+          },
           _sum: { amount: true },
         });
         return { stationId: st.id, collected: agg._sum.amount ?? 0 };
@@ -85,8 +92,15 @@ export class ReportsService {
       statusCounts[s] = 0;
     }
 
-    const nonCollectibleStatuses = new Set<string>([
-      CaseStatus.DRAFT,
+    const collectibleStatuses = new Set<string>([
+      CaseStatus.ORDER_ISSUED,
+      CaseStatus.INSTALLMENT_ACTIVE,
+      CaseStatus.PENDING_PROSECUTION_APPROVAL,
+      CaseStatus.PAID_CLOSED,
+      CaseStatus.REFERRED_PROSECUTOR,
+    ]);
+    const excludedFromFineTotals = new Set<string>([
+      CaseStatus.CANCELLED,
       CaseStatus.DISMISSED,
     ]);
 
@@ -95,10 +109,14 @@ export class ReportsService {
     let collectibleFineAmount = 0;
     for (const g of statusGroups) {
       statusCounts[g.status] = g._count._all;
-      totalCases += g._count._all;
+      if (g.status !== CaseStatus.CANCELLED) {
+        totalCases += g._count._all;
+      }
       const sum = g._sum.fineAmount ?? 0;
-      totalFineAmount += sum;
-      if (!nonCollectibleStatuses.has(g.status)) {
+      if (!excludedFromFineTotals.has(g.status)) {
+        totalFineAmount += sum;
+      }
+      if (collectibleStatuses.has(g.status)) {
         collectibleFineAmount += sum;
       }
     }
@@ -114,11 +132,12 @@ export class ReportsService {
       const rows = stationStatusGroups.filter((g) => g.stationId === st.id);
       const countStatus = (s: CaseStatus) =>
         rows.find((r) => r.status === s)?._count._all ?? 0;
-      const stTotalCases = rows.reduce((sum, r) => sum + r._count._all, 0);
-      const stTotalFine = rows.reduce(
-        (sum, r) => sum + (r._sum.fineAmount ?? 0),
-        0,
-      );
+      const stTotalCases = rows
+        .filter((r) => r.status !== CaseStatus.CANCELLED)
+        .reduce((sum, r) => sum + r._count._all, 0);
+      const stTotalFine = rows
+        .filter((r) => !excludedFromFineTotals.has(r.status))
+        .reduce((sum, r) => sum + (r._sum.fineAmount ?? 0), 0);
       const stCollected = collectedByStation.get(st.id) ?? 0;
 
       return {

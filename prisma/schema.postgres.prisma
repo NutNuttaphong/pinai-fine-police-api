@@ -12,6 +12,8 @@ model PoliceStation {
   code      String            @unique
   name      String
   province  String
+  address   String?
+  phone     String?
   createdAt DateTime          @default(now())
   users     User[]
   cases     FineCase[]
@@ -76,10 +78,13 @@ model FineCase {
   fineAmount               Float
   status                   String                    @default("DRAFT")
   noticeIssuedAt           DateTime?
+  noticeDeliveredAt        DateTime?
   explanationDueAt         DateTime?
   explanationText          String?
   explanationAt            DateTime?
   orderIssuedAt            DateTime?
+  orderDeliveredAt         DateTime?
+  postalTrackingNo         String?
   paymentDueAt             DateTime?
   prescriptionDueAt        DateTime?
   dismissReason            String?

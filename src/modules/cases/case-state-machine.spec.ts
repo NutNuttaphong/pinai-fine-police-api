@@ -13,6 +13,12 @@ describe('CaseStateMachine', () => {
       assertValidTransition(CaseStatus.DRAFT, CaseStatus.NOTICE_ISSUED),
     ).not.toThrow();
     expect(() =>
+      assertValidTransition(CaseStatus.DRAFT, CaseStatus.CANCELLED),
+    ).not.toThrow();
+    expect(() =>
+      assertValidTransition(CaseStatus.NOTICE_ISSUED, CaseStatus.DISMISSED),
+    ).not.toThrow();
+    expect(() =>
       assertValidTransition(
         CaseStatus.NOTICE_ISSUED,
         CaseStatus.EXPLANATION_RECEIVED,

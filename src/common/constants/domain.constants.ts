@@ -16,6 +16,7 @@ export enum CaseStatus {
   PENDING_PROSECUTION_APPROVAL = 'PENDING_PROSECUTION_APPROVAL',
   PAID_CLOSED = 'PAID_CLOSED',
   DISMISSED = 'DISMISSED',
+  CANCELLED = 'CANCELLED',
   REFERRED_PROSECUTOR = 'REFERRED_PROSECUTOR',
 }
 
@@ -24,6 +25,7 @@ export enum ApprovalStepStatus {
   PENDING = 'PENDING',
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
+  CANCELLED_BY_PAYMENT = 'CANCELLED_BY_PAYMENT',
 }
 
 export const PROSECUTION_APPROVAL_CHAIN: Array<{
@@ -61,10 +63,11 @@ export enum DocumentType {
 }
 
 export const ALLOWED_TRANSITIONS: Record<CaseStatus, CaseStatus[]> = {
-  [CaseStatus.DRAFT]: [CaseStatus.NOTICE_ISSUED],
+  [CaseStatus.DRAFT]: [CaseStatus.NOTICE_ISSUED, CaseStatus.CANCELLED],
   [CaseStatus.NOTICE_ISSUED]: [
     CaseStatus.EXPLANATION_RECEIVED,
     CaseStatus.ORDER_ISSUED,
+    CaseStatus.DISMISSED,
     CaseStatus.RETURNED_FOR_REVISION,
   ],
   [CaseStatus.EXPLANATION_RECEIVED]: [
@@ -83,10 +86,12 @@ export const ALLOWED_TRANSITIONS: Record<CaseStatus, CaseStatus[]> = {
     CaseStatus.PAID_CLOSED,
     CaseStatus.INSTALLMENT_ACTIVE,
     CaseStatus.PENDING_PROSECUTION_APPROVAL,
+    CaseStatus.DISMISSED,
   ],
   [CaseStatus.INSTALLMENT_ACTIVE]: [
     CaseStatus.PAID_CLOSED,
     CaseStatus.PENDING_PROSECUTION_APPROVAL,
+    CaseStatus.DISMISSED,
   ],
   [CaseStatus.PENDING_PROSECUTION_APPROVAL]: [
     CaseStatus.RETURNED_FOR_REVISION,
@@ -95,6 +100,7 @@ export const ALLOWED_TRANSITIONS: Record<CaseStatus, CaseStatus[]> = {
   ],
   [CaseStatus.PAID_CLOSED]: [],
   [CaseStatus.DISMISSED]: [],
+  [CaseStatus.CANCELLED]: [],
   [CaseStatus.REFERRED_PROSECUTOR]: [],
 };
 

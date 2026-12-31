@@ -73,7 +73,9 @@ export class CitizenService {
     const fineCase = await this.prisma.fineCase.findUnique({
       where: { id: caseId },
       include: {
-        station: { select: { name: true, province: true, code: true } },
+        station: {
+          select: { name: true, province: true, code: true, address: true, phone: true },
+        },
         accused: { select: { fullName: true, nationalIdMasked: true } },
         documents: {
           orderBy: { issuedAt: 'desc' },
@@ -83,7 +85,9 @@ export class CitizenService {
             docNumber: true,
             version: true,
             verificationCode: true,
+            payloadJson: true,
             issuedAt: true,
+            issuedBy: { select: { rank: true, fullName: true } },
           },
         },
         payments: {
@@ -112,12 +116,12 @@ export class CitizenService {
           },
         },
         evidences: {
-          where: { source: 'CITIZEN_EXPLANATION' },
           orderBy: { uploadedAt: 'desc' },
           select: {
             id: true,
             originalName: true,
             caption: true,
+            capturedAt: true,
             uploadedAt: true,
             source: true,
           },
@@ -130,6 +134,36 @@ export class CitizenService {
     }
 
     const paidTotal = fineCase.payments.reduce((s, p) => s + p.amount, 0);
+    const remainingFine = Math.max(0, fineCase.fineAmount - paidTotal);
+    const nextUnpaidInstallment =
+      fineCase.status === CaseStatus.INSTALLMENT_ACTIVE
+        ? fineCase.installments.find((i) => i.status !== 'PAID')
+        : undefined;
+    const qrPayAmount = nextUnpaidInstallment
+      ? Math.min(nextUnpaidInstallment.amount, remainingFine)
+      : remainingFine;
+
+    const sanitizedDocuments = fineCase.documents.map((doc) => {
+      let safePayloadJson: string | undefined;
+      if (doc.payloadJson) {
+        try {
+          const parsed = JSON.parse(doc.payloadJson) as Record<string, unknown>;
+          safePayloadJson = JSON.stringify({
+            fineAmount: parsed.fineAmount,
+            explanationDueAt: parsed.explanationDueAt,
+            paymentDueAt: parsed.paymentDueAt,
+            prosecutorRefNo: parsed.prosecutorRefNo,
+            referredAt: parsed.referredAt,
+          });
+        } catch {
+          safePayloadJson = undefined;
+        }
+      }
+      return {
+        ...doc,
+        payloadJson: safePayloadJson,
+      };
+    });
 
     return {
       id: fineCase.id,
@@ -143,8 +177,14 @@ export class CitizenService {
       location: fineCase.location,
       fineAmount: fineCase.fineAmount,
       paidTotal,
-      remainingFine: Math.max(0, fineCase.fineAmount - paidTotal),
+      remainingFine,
+      nextInstallmentAmount: nextUnpaidInstallment?.amount ?? null,
       status: fineCase.status,
+      noticeDeliveredAt: fineCase.noticeDeliveredAt,
+      orderDeliveredAt: fineCase.orderDeliveredAt,
+      postalTrackingNo: fineCase.postalTrackingNo,
+      dismissReason: fineCase.dismissReason,
+      prosecutorRefNo: fineCase.prosecutorRefNo,
       explanationDueAt: fineCase.explanationDueAt,
       explanationText: fineCase.explanationText,
       explanationAt: fineCase.explanationAt,
@@ -155,50 +195,58 @@ export class CitizenService {
       installmentDecisionNote: fineCase.installmentDecisionNote,
       station: fineCase.station,
       accused: fineCase.accused,
-      documents: fineCase.documents,
+      documents: sanitizedDocuments,
       payments: fineCase.payments,
       installments: fineCase.installments,
-      citizenEvidences: fineCase.evidences,
-      promptPayPayload: `PINAI-FINE|${fineCase.caseNumber}|${Math.max(0, fineCase.fineAmount - paidTotal)}`,
+      officerEvidences: fineCase.evidences.filter((e) => e.source !== 'CITIZEN_EXPLANATION'),
+      citizenEvidences: fineCase.evidences.filter((e) => e.source === 'CITIZEN_EXPLANATION'),
+      promptPayPayload: `PINAI-FINE|${fineCase.caseNumber}|${qrPayAmount}`,
     };
   }
 
   async lookup(dto: CitizenLookupDto) {
     const ref = dto.referenceNo.trim();
-    const fineCase = await this.prisma.fineCase.findFirst({
+    const candidates = await this.prisma.fineCase.findMany({
       where: {
         OR: [{ caseNumber: ref }, { ptmTicketNo: ref }],
+        status: { notIn: [CaseStatus.DRAFT, CaseStatus.CANCELLED] },
       },
       include: { accused: true },
+      orderBy: { createdAt: 'desc' },
     });
 
-    if (!fineCase || !fineCase.accused || fineCase.status === CaseStatus.DRAFT) {
-      throw new UnauthorizedException(
-        'ไม่พบข้อมูลสำนวน หรือเลขประจำตัวประชาชนไม่ตรงกับข้อมูลในระบบ',
-      );
+    const inputNationalId = dto.nationalId.trim();
+    let matchedCase: (typeof candidates)[number] | null = null;
+    for (const candidate of candidates) {
+      if (!candidate.accused) continue;
+      try {
+        const decryptedId = decryptPii(candidate.accused.nationalIdEncrypted);
+        if (this.safeEqual(decryptedId, inputNationalId)) {
+          matchedCase = candidate;
+          break;
+        }
+      } catch {
+        continue;
+      }
     }
 
-    let decryptedId = '';
-    try {
-      decryptedId = decryptPii(fineCase.accused.nationalIdEncrypted);
-    } catch {
-      throw new UnauthorizedException('ไม่สามารถตรวจสอบข้อมูลประจำตัวได้');
-    }
-
-    if (!this.safeEqual(decryptedId, dto.nationalId.trim())) {
+    if (!matchedCase) {
       throw new UnauthorizedException(
         'ไม่พบข้อมูลสำนวน หรือเลขประจำตัวประชาชนไม่ตรงกับข้อมูลในระบบ',
       );
     }
 
     const citizenToken = await this.jwtService.signAsync(
-      { scope: 'CITIZEN_CASE', caseId: fineCase.id } satisfies CitizenTokenPayload,
+      {
+        scope: 'CITIZEN_CASE',
+        caseId: matchedCase.id,
+      } satisfies CitizenTokenPayload,
       { expiresIn: '30m' },
     );
 
     return {
       citizenToken,
-      case: await this.formatCitizenCase(fineCase.id),
+      case: await this.formatCitizenCase(matchedCase.id),
     };
   }
 
@@ -235,7 +283,7 @@ export class CitizenService {
 
     await this.auditService.record({
       caseId,
-      actorId: fineCase.officerId,
+      actorId: null,
       action: 'CITIZEN_EXPLANATION_SUBMITTED',
       before: { status: fineCase.status },
       after: {
@@ -258,6 +306,7 @@ export class CitizenService {
 
     const fineCase = await this.prisma.fineCase.findUnique({
       where: { id: caseId },
+      include: { payments: { select: { amount: true } } },
     });
     if (!fineCase) {
       throw new NotFoundException('ไม่พบข้อมูลสำนวน');
@@ -271,6 +320,47 @@ export class CitizenService {
 
     if (fineCase.installmentRequestStatus === 'APPROVED') {
       throw new BadRequestException('สำนวนนี้ได้รับอนุมัติแผนผ่อนชำระแล้ว');
+    }
+    if (fineCase.installmentRequestStatus === 'REJECTED') {
+      throw new BadRequestException(
+        'คำร้องขอผ่อนชำระของสำนวนนี้ถูกพิจารณาไม่อนุมัติแล้ว กรุณาชำระค่าปรับเต็มจำนวนหรือติดต่อสถานีตำรวจโดยตรง',
+      );
+    }
+    if (
+      fineCase.paymentDueAt &&
+      Date.now() > fineCase.paymentDueAt.getTime()
+    ) {
+      throw new BadRequestException(
+        'เลยกำหนดวันชำระค่าปรับตามคำสั่ง พหน.2-1 แล้ว ไม่สามารถยื่นคำร้องขอผ่อนชำระออนไลน์ได้',
+      );
+    }
+
+    const paidSoFar = fineCase.payments.reduce((sum, p) => sum + p.amount, 0);
+    const remaining = Math.max(0, fineCase.fineAmount - paidSoFar);
+    if (remaining < 500) {
+      throw new BadRequestException(
+        'ยอดค่าปรับคงค้างต่ำกว่า 500 บาท ไม่เข้าเงื่อนไขการยื่นคำร้องขอผ่อนชำระรายเดือน',
+      );
+    }
+
+    if (fineCase.prescriptionDueAt) {
+      const lastDueDate = new Date(
+        Date.now() + dto.requestedMonths * 30 * 86400000,
+      );
+      if (lastDueDate.getTime() > fineCase.prescriptionDueAt.getTime()) {
+        const maxAllowedMonths = Math.floor(
+          (fineCase.prescriptionDueAt.getTime() - Date.now()) /
+            (30 * 86400000),
+        );
+        if (maxAllowedMonths < 2) {
+          throw new BadRequestException(
+            'ไม่สามารถขอผ่อนชำระได้ เนื่องจากระยะเวลาที่เหลือก่อนครบอายุความคดี 1 ปี น้อยกว่า 60 วัน',
+          );
+        }
+        throw new BadRequestException(
+          `จำนวนงวดที่ขอ (${dto.requestedMonths} งวด) เกินกำหนดอายุความคดี 1 ปี กรุณาเลือกไม่เกิน ${maxAllowedMonths} งวด`,
+        );
+      }
     }
 
     const note = `ขอผ่อนชำระ ${dto.requestedMonths} งวด — เหตุผล: ${dto.reason.trim()}`;
@@ -287,7 +377,7 @@ export class CitizenService {
 
     await this.auditService.record({
       caseId,
-      actorId: fineCase.officerId,
+      actorId: null,
       action: 'CITIZEN_INSTALLMENT_REQUESTED',
       after: {
         source: 'CITIZEN_PORTAL',
@@ -378,14 +468,14 @@ export class CitizenService {
               normalizedCaption?.trim() ||
               'หลักฐานประกอบคำชี้แจงจากผู้ถูกกล่าวหา',
             source: 'CITIZEN_EXPLANATION',
-            uploadedById: fineCase.officerId,
+            uploadedById: null,
           },
         });
       }
 
       await this.auditService.record({
         caseId,
-        actorId: fineCase.officerId,
+        actorId: null,
         action: 'CITIZEN_EVIDENCE_UPLOADED',
         after: {
           source: 'CITIZEN_PORTAL',
@@ -401,6 +491,26 @@ export class CitizenService {
     }
   }
 
+  async getEvidenceFile(
+    caseId: string,
+    evidenceId: string,
+    authHeader: string | undefined,
+  ) {
+    await this.verifyCitizenToken(authHeader, caseId);
+    const evidence = await this.prisma.caseEvidence.findFirst({
+      where: { id: evidenceId, caseId },
+    });
+    if (!evidence) {
+      throw new NotFoundException('ไม่พบรูปภาพหลักฐานที่ระบุ');
+    }
+    const stream = await this.storage.readStream(evidence.fileName);
+    return {
+      stream,
+      mimeType: evidence.mimeType,
+      originalName: evidence.originalName,
+    };
+  }
+
   async verifyDocument(code: string) {
     const normalized = code.trim().toUpperCase();
     const doc = await this.prisma.caseDocument.findUnique({
@@ -408,6 +518,7 @@ export class CitizenService {
       include: {
         case: {
           select: {
+            id: true,
             caseNumber: true,
             status: true,
             fineAmount: true,
@@ -420,18 +531,36 @@ export class CitizenService {
     });
 
     if (doc) {
+      let snapshotFineAmount = doc.case.fineAmount;
+      try {
+        const parsed = JSON.parse(doc.payloadJson) as { fineAmount?: unknown };
+        if (typeof parsed.fineAmount === 'number') {
+          snapshotFineAmount = parsed.fineAmount;
+        }
+      } catch {
+        // Fallback to live case fineAmount when payloadJson has no fineAmount
+      }
+      const latestDoc = await this.prisma.caseDocument.findFirst({
+        where: { caseId: doc.case.id, docType: doc.docType },
+        orderBy: { version: 'desc' },
+        select: { version: true },
+      });
+      const latestVersion = latestDoc?.version ?? doc.version;
+
       return {
         valid: true,
         verificationCode: doc.verificationCode,
         docType: doc.docType,
         docNumber: doc.docNumber,
         version: doc.version,
+        latestVersion,
+        hasNewerVersion: latestVersion > doc.version,
         issuedAt: doc.issuedAt,
         issuedBy: `${doc.issuedBy.rank} ${doc.issuedBy.fullName}`,
         caseNumber: doc.case.caseNumber,
         caseStatus: doc.case.status,
         licensePlate: doc.case.licensePlate,
-        fineAmount: doc.case.fineAmount,
+        fineAmount: snapshotFineAmount,
         stationName: doc.case.station.name,
         province: doc.case.station.province,
       };

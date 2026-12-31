@@ -12,6 +12,8 @@ model PoliceStation {
   code      String            @unique
   name      String
   province  String
+  address   String?
+  phone     String?
   createdAt DateTime          @default(now())
   users     User[]
   cases     FineCase[]
@@ -76,10 +78,13 @@ model FineCase {
   fineAmount        Float
   status                 String          @default("DRAFT") // DRAFT | NOTICE_ISSUED | EXPLANATION_RECEIVED | RETURNED_FOR_REVISION | ORDER_ISSUED | INSTALLMENT_ACTIVE | PENDING_PROSECUTION_APPROVAL | PAID_CLOSED | DISMISSED | REFERRED_PROSECUTOR
   noticeIssuedAt         DateTime?
+  noticeDeliveredAt      DateTime?
   explanationDueAt       DateTime?
   explanationText        String?
   explanationAt          DateTime?
   orderIssuedAt            DateTime?
+  orderDeliveredAt         DateTime?
+  postalTrackingNo         String?
   paymentDueAt             DateTime?
   prescriptionDueAt        DateTime?
   dismissReason            String?
@@ -150,8 +155,8 @@ model CaseEvidence {
   caption      String?
   capturedAt   DateTime?
   source       String    @default("OFFICER") // OFFICER | CITIZEN_EXPLANATION
-  uploadedById String
-  uploadedBy   User      @relation(fields: [uploadedById], references: [id])
+  uploadedById String?
+  uploadedBy   User?     @relation(fields: [uploadedById], references: [id])
   uploadedAt   DateTime  @default(now())
 
   @@index([caseId, uploadedAt])
@@ -213,8 +218,8 @@ model AuditLog {
   id         String    @id @default(uuid())
   caseId     String?
   case       FineCase? @relation(fields: [caseId], references: [id], onDelete: SetNull)
-  actorId    String
-  actor      User      @relation(fields: [actorId], references: [id])
+  actorId    String?
+  actor      User?     @relation(fields: [actorId], references: [id])
   action     String
   beforeJson String?
   afterJson  String?

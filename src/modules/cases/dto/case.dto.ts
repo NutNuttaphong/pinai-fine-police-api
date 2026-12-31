@@ -1,6 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsDateString,
   IsEnum,
   IsInt,
@@ -13,12 +16,17 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
 import { CaseStatus, TicketType } from '../../../common/constants/domain.constants';
+
+const trimValue = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim() : value;
 
 export class CreateCaseDto {
   @ApiPropertyOptional({ example: 'PTM-6900199999' })
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   ptmTicketNo?: string;
 
@@ -27,27 +35,32 @@ export class CreateCaseDto {
   ticketType!: TicketType;
 
   @ApiProperty({ example: 'TR-101' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseCode!: string;
 
   @ApiProperty({ example: 'ขับรถเร็วเกินกว่าอัตราที่กฎหมายกำหนด' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseTitle!: string;
 
   @ApiProperty({ example: 'พ.ร.บ.จราจรทางบก พ.ศ. 2522 มาตรา 67 วรรคหนึ่ง' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseLawSection!: string;
 
   @ApiProperty({ example: 'กข 1234 กรุงเทพมหานคร' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   licensePlate!: string;
 
   @ApiPropertyOptional({ example: 'รถยนต์นั่งส่วนบุคคลไม่เกิน 7 คน' })
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   vehicleType?: string;
 
@@ -56,6 +69,7 @@ export class CreateCaseDto {
   incidentAt!: string;
 
   @ApiProperty({ example: 'ถนนพระรามที่ 1 เขตปทุมวัน กรุงเทพมหานคร' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   location!: string;
@@ -68,22 +82,26 @@ export class CreateCaseDto {
   fineAmount!: number;
 
   @ApiProperty({ example: '1100701234567' })
+  @Transform(trimValue)
   @IsString()
   @Matches(/^\d{13}$/, { message: 'เลขบัตรประจำตัวประชาชนต้องเป็นตัวเลข 13 หลัก' })
   accusedNationalId!: string;
 
   @ApiProperty({ example: 'นายสมหมาย รักดี' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   accusedFullName!: string;
 
   @ApiProperty({ example: '123 ถนนพญาไท เขตราชเทวี กรุงเทพมหานคร 10400' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   accusedAddress!: string;
 
   @ApiPropertyOptional({ example: '081-234-5678' })
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   accusedPhone?: string;
 }
@@ -113,6 +131,16 @@ export class QueryCasesDto {
   @Min(1)
   @Max(50)
   limit?: number = 10;
+
+  @ApiPropertyOptional({ enum: ['createdAt', 'updatedAt'], default: 'createdAt' })
+  @IsOptional()
+  @IsEnum(['createdAt', 'updatedAt'])
+  sortBy?: 'createdAt' | 'updatedAt' = 'createdAt';
+
+  @ApiPropertyOptional({ description: 'กรองเฉพาะสำนวนที่มีคำร้องขอผ่อนชำระรออนุมัติ (true)' })
+  @IsOptional()
+  @IsString()
+  installmentPending?: string;
 }
 
 export class IssueNoticeDto {
@@ -127,6 +155,7 @@ export class IssueNoticeDto {
 
 export class SubmitExplanationDto {
   @ApiProperty({ example: 'ผู้ถูกกล่าวหาชี้แจงว่ามีเหตุฉุกเฉินทางการแพทย์พร้อมเอกสารรับรอง' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   explanationText!: string;
@@ -152,8 +181,18 @@ export class IssueOrderDto {
 
 export class DismissCaseDto {
   @ApiProperty({ example: 'ตรวจสอบหลักฐานแล้วพบว่าป้ายทะเบียนรถไม่ตรงกับผู้ถูกกล่าวหา' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
+  reason!: string;
+}
+
+export class CancelCaseDto {
+  @ApiProperty({ example: 'บันทึกข้อมูลร่างสำนวนซ้ำซ้อนหรือผิดพลาดก่อนออก พหน.1' })
+  @Transform(trimValue)
+  @IsString()
+  @IsNotEmpty({ message: 'กรุณาระบุเหตุผลการยกเลิกสำนวนร่าง' })
+  @MaxLength(500)
   reason!: string;
 }
 
@@ -184,23 +223,27 @@ export class RecordPaymentDto {
   totalInstallments?: number = 1;
 
   @ApiProperty({ example: 'RCP-2569-10101-0102' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   referenceNo!: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   note?: string;
 }
 
 export class ReferProsecutorDto {
   @ApiProperty({ example: 'อส.2569/10101-0021' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   prosecutorRefNo!: string;
 
   @ApiProperty({ example: 'ผู้ถูกกล่าวหาปฏิเสธข้อกล่าวหาและไม่ชำระค่าปรับภายในกำหนด ส่งสำนวนฟ้องศาลตาม ม.23' })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   prosecutorNotes!: string;
@@ -224,10 +267,38 @@ export class RequestProsecutionApprovalDto {
     example:
       'ผู้ถูกกล่าวหาไม่ชำระค่าปรับภายใน 30 วันหลังได้รับคำสั่ง พหน.2-1 เอกสารและพยานหลักฐานครบถ้วน ขอเสนอพิจารณาอนุมัติส่งอัยการตามมาตรา 23',
   })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   @MaxLength(1000)
   notes!: string;
+
+  @ApiPropertyOptional({
+    enum: ['OVERDUE', 'OBJECTED'],
+    default: 'OVERDUE',
+    description:
+      'OVERDUE = ไม่ชำระภายในกำหนดตาม พหน.2-1, OBJECTED = ผู้ถูกกล่าวหาปฏิเสธ/โต้แย้งคำสั่งปรับ ม.23',
+  })
+  @IsOptional()
+  @IsEnum(['OVERDUE', 'OBJECTED'])
+  referralTrigger?: 'OVERDUE' | 'OBJECTED' = 'OVERDUE';
+}
+
+export class RecordDeliveryDto {
+  @ApiProperty({ enum: ['PHN_1', 'PHN_2_1'], example: 'PHN_1' })
+  @IsEnum(['PHN_1', 'PHN_2_1'])
+  docType!: 'PHN_1' | 'PHN_2_1';
+
+  @ApiProperty({ example: '2026-12-20T09:00:00.000Z' })
+  @IsDateString()
+  deliveredAt!: string;
+
+  @ApiPropertyOptional({ example: 'RF123456789TH' })
+  @IsOptional()
+  @Transform(trimValue)
+  @IsString()
+  @MaxLength(100)
+  postalTrackingNo?: string;
 }
 
 export class DecideApprovalStepDto {
@@ -239,6 +310,7 @@ export class DecideApprovalStepDto {
     example: 'ตรวจสอบสำนวน เอกสาร พหน.1 และ พหน.2-1 ครบถ้วนถูกต้อง เห็นควรอนุมัติ',
   })
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @MaxLength(1000)
   comment?: string;
@@ -248,6 +320,7 @@ export class ReturnForRevisionDto {
   @ApiProperty({
     example: 'กรุณาตรวจสอบเลขทะเบียนรถและแนบภาพถ่ายประกอบความผิดเพิ่มเติมให้ชัดเจน',
   })
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   @MaxLength(1000)
@@ -274,11 +347,25 @@ export class ReissueDocumentDto {
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  @ApiPropertyOptional({
+    example: 30,
+    minimum: 30,
+    maximum: 90,
+    description: 'รีเซ็ตวันครบกำหนดชี้แจงใหม่ (สำหรับ พหน.1 ฉบับปรับปรุง)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(90)
+  resetDueDays?: number;
 }
 
 export class UpdateCaseDto {
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   ptmTicketNo?: string;
 
@@ -289,30 +376,35 @@ export class UpdateCaseDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseCode?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseTitle?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   offenseLawSection?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   licensePlate?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   vehicleType?: string;
 
@@ -323,6 +415,7 @@ export class UpdateCaseDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   location?: string;
@@ -337,6 +430,7 @@ export class UpdateCaseDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @Matches(/^\d{13}$/, {
     message: 'เลขบัตรประจำตัวประชาชนต้องเป็นตัวเลข 13 หลัก',
@@ -345,18 +439,21 @@ export class UpdateCaseDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   accusedFullName?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   @IsNotEmpty()
   accusedAddress?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimValue)
   @IsString()
   accusedPhone?: string;
 }
@@ -395,4 +492,90 @@ export class DecideInstallmentPlanDto {
   @IsString()
   @MaxLength(500)
   decisionNote?: string;
+}
+
+export class BatchIssueNoticeDto {
+  @ApiProperty({ type: [String], example: ['case-id-1', 'case-id-2'] })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'กรุณาเลือกอย่างน้อย 1 สำนวน' })
+  @ArrayMaxSize(50, { message: 'ออก พหน.1 แบบกลุ่มได้สูงสุด 50 สำนวนต่อครั้ง' })
+  @IsString({ each: true })
+  caseIds!: string[];
+
+  @ApiPropertyOptional({ default: 30, minimum: 30, maximum: 90 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30)
+  @Max(90)
+  explanationDays?: number = 30;
+}
+
+export class BatchImportRowDto {
+  @IsOptional()
+  @IsString()
+  ptmTicketNo?: string;
+
+  @IsOptional()
+  @IsString()
+  ticketType?: string;
+
+  @IsOptional()
+  @IsString()
+  offenseCode?: string;
+
+  @IsOptional()
+  @IsString()
+  offenseTitle?: string;
+
+  @IsOptional()
+  @IsString()
+  offenseLawSection?: string;
+
+  @IsOptional()
+  @IsString()
+  licensePlate?: string;
+
+  @IsOptional()
+  @IsString()
+  vehicleType?: string;
+
+  @IsOptional()
+  @IsString()
+  incidentAt?: string;
+
+  @IsOptional()
+  @IsString()
+  location?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  fineAmount?: number;
+
+  @IsOptional()
+  @IsString()
+  accusedNationalId?: string;
+
+  @IsOptional()
+  @IsString()
+  accusedFullName?: string;
+
+  @IsOptional()
+  @IsString()
+  accusedAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  accusedPhone?: string;
+}
+
+export class BatchImportCasesDto {
+  @ApiProperty({ type: [BatchImportRowDto] })
+  @IsArray()
+  @ArrayMinSize(1, { message: 'ไม่พบข้อมูลแถวสำหรับนำเข้า' })
+  @ArrayMaxSize(100, { message: 'นำเข้าสำนวนแบบกลุ่มได้สูงสุด 100 แถวต่อครั้ง' })
+  @ValidateNested({ each: true })
+  @Type(() => BatchImportRowDto)
+  rows!: BatchImportRowDto[];
 }

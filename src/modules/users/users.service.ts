@@ -193,7 +193,11 @@ export class UsersService {
       select: USER_PUBLIC_SELECT,
     });
 
-    if (dto.isActive === false || dto.password) {
+    const roleChanged = dto.role !== undefined && dto.role !== existing.role;
+    const stationChanged =
+      dto.stationId !== undefined && dto.stationId !== existing.stationId;
+
+    if (dto.isActive === false || dto.password || roleChanged || stationChanged) {
       await this.prisma.$transaction([
         this.prisma.refreshToken.updateMany({
           where: { userId: id, revokedAt: null },

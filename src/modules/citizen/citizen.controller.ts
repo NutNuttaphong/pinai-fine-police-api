@@ -6,13 +6,15 @@ import {
   Param,
   Post,
   Req,
+  Res,
+  StreamableFile,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Request } from 'express';
+import { Request, Response } from 'express';
 import { CitizenService } from './citizen.service';
 import { LoginRateLimitGuard } from '../../common/guards/login-rate-limit.guard';
 import {
@@ -95,6 +97,27 @@ export class CitizenController {
       authHeader,
       req.ip,
     );
+  }
+
+  @Get('cases/:caseId/evidences/:evidenceId/file')
+  @ApiOperation({
+    summary: 'ประชาชนเปิดดูรูปภาพหลักฐานความผิดและหลักฐานคำชี้แจงในสำนวนของตนเอง',
+  })
+  async getEvidenceFile(
+    @Param('caseId') caseId: string,
+    @Param('evidenceId') evidenceId: string,
+    @Headers('authorization') authHeader: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const fileMeta = await this.citizenService.getEvidenceFile(
+      caseId,
+      evidenceId,
+      authHeader,
+    );
+    res.setHeader('Content-Type', fileMeta.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return new StreamableFile(fileMeta.stream);
   }
 
   @Get('verify-document/:code')

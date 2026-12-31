@@ -46,12 +46,33 @@ export class ProsecutionApprovalService {
       CaseStatus.PENDING_PROSECUTION_APPROVAL,
     );
 
+    const now = new Date();
+    const isObjected = dto.referralTrigger === 'OBJECTED';
+    if (!isObjected) {
+      const hasOverdueInstallment = fineCase.installments.some(
+        (s) => s.status !== 'PAID' && s.dueDate.getTime() < now.getTime(),
+      );
+      const isPaymentOverdue =
+        (fineCase.paymentDueAt !== null &&
+          fineCase.paymentDueAt.getTime() < now.getTime()) ||
+        hasOverdueInstallment;
+      if (!isPaymentOverdue) {
+        throw new BadRequestException(
+          'ยังไม่พ้นกำหนดชำระค่าปรับตามคำสั่ง พหน.2-1 จึงยังไม่สามารถเสนอขออนุมัติส่งอัยการได้ (หากผู้ถูกกล่าวหาปฏิเสธ/โต้แย้งคำสั่ง พหน.2-1 กรุณาเลือกเหตุส่งอัยการแบบปฏิเสธคำสั่งตาม ม.23)',
+        );
+      }
+    }
+
+    const formattedNotes =
+      isObjected && !dto.notes.includes('ปฏิเสธ') && !dto.notes.includes('โต้แย้ง')
+        ? `[ผู้ถูกกล่าวหาปฏิเสธ/โต้แย้งคำสั่ง พหน.2-1 ม.23] ${dto.notes.trim()}`
+        : dto.notes.trim();
+
     const lastRound = fineCase.approvalSteps.reduce(
       (max, step) => Math.max(max, step.round),
       0,
     );
     const nextRound = lastRound + 1;
-    const now = new Date();
 
     await this.prisma.$transaction(async (tx) => {
       await tx.fineCase.update({
@@ -73,7 +94,7 @@ export class ProsecutionApprovalService {
               : def.stepOrder === 2
                 ? ApprovalStepStatus.PENDING
                 : ApprovalStepStatus.WAITING,
-            comment: isStepOne ? dto.notes.trim() : null,
+            comment: isStepOne ? formattedNotes : null,
             decidedById: isStepOne ? user.sub : null,
             decidedAt: isStepOne ? now : null,
           },
@@ -89,6 +110,7 @@ export class ProsecutionApprovalService {
       after: {
         status: CaseStatus.PENDING_PROSECUTION_APPROVAL,
         round: nextRound,
+        referralTrigger: isObjected ? 'OBJECTED' : 'OVERDUE',
       },
       ipAddress,
     });

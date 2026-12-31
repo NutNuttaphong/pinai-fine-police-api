@@ -7,6 +7,8 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { Permission } from '../../common/constants/permissions.constants';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { AuthUserPayload } from '../../common/constants/domain.constants';
 
 @ApiTags('Audit Logs')
 @ApiBearerAuth()
@@ -17,19 +19,27 @@ export class AuditController {
 
   @Get()
   @RequirePermissions(Permission.AUDIT_VIEW)
-  @ApiOperation({ summary: 'ตรวจสอบ Global Audit Log ทั้งระบบ (เฉพาะ ADMIN)' })
-  findAll(@Query() query: QueryAuditLogsDto) {
-    return this.auditService.findAll(query);
+  @ApiOperation({
+    summary: 'ตรวจสอบ Audit Log (ADMIN ดูทั้งระบบ / ผกก. ดูเฉพาะสถานีตนเอง)',
+  })
+  findAll(
+    @Query() query: QueryAuditLogsDto,
+    @CurrentUser() user: AuthUserPayload,
+  ) {
+    return this.auditService.findAll(query, user);
   }
 
   @Get('export')
   @RequirePermissions(Permission.AUDIT_VIEW)
-  @ApiOperation({ summary: 'ส่งออก Global Audit Log เป็นไฟล์ CSV (เฉพาะ ADMIN)' })
+  @ApiOperation({
+    summary: 'ส่งออก Audit Log เป็นไฟล์ CSV (ADMIN ทั้งระบบ / ผกก. เฉพาะสถานีตนเอง)',
+  })
   async exportCsv(
     @Query() query: QueryAuditLogsDto,
+    @CurrentUser() user: AuthUserPayload,
     @Res() res: Response,
   ): Promise<void> {
-    const csv = await this.auditService.exportCsv(query);
+    const csv = await this.auditService.exportCsv(query, user);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader(
       'Content-Disposition',

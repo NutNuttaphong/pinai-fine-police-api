@@ -72,9 +72,11 @@ export const ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
   ],
   [UserRole.COMMANDER]: [
     Permission.CASE_VIEW,
+    Permission.CASE_DISMISS,
     Permission.PROSECUTION_APPROVE_STEP_3,
     Permission.PROSECUTION_REFER,
     Permission.USER_VIEW,
+    Permission.AUDIT_VIEW,
     Permission.REPORT_VIEW,
     Permission.PII_REVEAL,
   ],

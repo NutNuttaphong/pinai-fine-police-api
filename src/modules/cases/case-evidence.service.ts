@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -39,6 +40,7 @@ export class CaseEvidenceService {
     if (
       fineCase.status === CaseStatus.PAID_CLOSED ||
       fineCase.status === CaseStatus.DISMISSED ||
+      fineCase.status === CaseStatus.CANCELLED ||
       fineCase.status === CaseStatus.REFERRED_PROSECUTOR
     ) {
       throw new BadRequestException(
@@ -151,6 +153,7 @@ export class CaseEvidenceService {
     if (
       fineCase.status === CaseStatus.PAID_CLOSED ||
       fineCase.status === CaseStatus.DISMISSED ||
+      fineCase.status === CaseStatus.CANCELLED ||
       fineCase.status === CaseStatus.REFERRED_PROSECUTOR
     ) {
       throw new BadRequestException(
@@ -164,6 +167,12 @@ export class CaseEvidenceService {
 
     if (!evidence) {
       throw new NotFoundException('ไม่พบรูปภาพหลักฐานที่ระบุ');
+    }
+
+    if (evidence.source === 'CITIZEN_EXPLANATION') {
+      throw new ForbiddenException(
+        'ไม่สามารถลบพยานหลักฐานแก้ข้อกล่าวหาที่ประชาชนยื่นผ่าน Citizen Portal ได้',
+      );
     }
 
     await this.prisma.caseEvidence.delete({ where: { id: evidence.id } });

@@ -8,6 +8,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import {
+  ApprovalStepStatus,
   AuthUserPayload,
   CaseStatus,
   DocumentType,
@@ -22,10 +23,13 @@ import {
 } from './case-state-machine';
 import { CasesService } from './cases.service';
 import {
+  BatchIssueNoticeDto,
+  CancelCaseDto,
   DecideInstallmentPlanDto,
   DismissCaseDto,
   IssueNoticeDto,
   IssueOrderDto,
+  RecordDeliveryDto,
   RecordPaymentDto,
   ReissueDocumentDto,
   ResubmitRevisionDto,
@@ -264,6 +268,15 @@ export class CaseWorkflowService {
     assertValidTransition(fineCase.status, CaseStatus.ORDER_ISSUED);
 
     const now = new Date();
+    if (
+      fineCase.status === CaseStatus.NOTICE_ISSUED &&
+      fineCase.explanationDueAt &&
+      now.getTime() < fineCase.explanationDueAt.getTime()
+    ) {
+      throw new BadRequestException(
+        'ยังไม่ครบกำหนดระยะเวลาชี้แจง 30 วันตาม พหน.1 จึงยังไม่สามารถออกคำสั่งปรับ พหน.2-1 ได้ (หากผู้ถูกกล่าวหามาชี้แจงหรือรับสารภาพก่อนกำหนด กรุณาบันทึกคำชี้แจงก่อน)',
+      );
+    }
     const finalFineAmount = dto.adjustedFineAmount ?? fineCase.fineAmount;
     const paymentDueAt = calculatePaymentDueDate(now, dto.paymentDays ?? 30);
     const docNumber = `พหน.2-1-${fineCase.caseNumber.replace('พน.', '').replace('/', '-')}`;
@@ -328,20 +341,79 @@ export class CaseWorkflowService {
     const fineCase = await this.casesService.findOne(id, user);
     assertValidTransition(fineCase.status, CaseStatus.DISMISSED);
 
+    const isPostOrderRevocation =
+      fineCase.status === CaseStatus.ORDER_ISSUED ||
+      fineCase.status === CaseStatus.INSTALLMENT_ACTIVE;
+
+    if (isPostOrderRevocation) {
+      if (user.role !== UserRole.COMMANDER) {
+        throw new ForbiddenException(
+          'การเพิกถอนคำสั่งปรับ พหน.2-1 หรือสั่งยุติเรื่องหลังออกคำสั่งปรับแล้ว เป็นอำนาจของผู้กำกับการสถานีตำรวจ (ผกก.) เท่านั้น',
+        );
+      }
+      if (fineCase.payments.length > 0) {
+        throw new BadRequestException(
+          'ไม่สามารถเพิกถอนคำสั่งปรับได้ เนื่องจากมีการบันทึกรับชำระค่าปรับในสำนวนนี้แล้ว',
+        );
+      }
+    } else if (user.role === UserRole.COMMANDER) {
+      throw new ForbiddenException(
+        'การสั่งยุติเรื่องก่อนออกคำสั่งปรับเป็นอำนาจพิจารณาของหัวหน้างานจราจร ส่วนผู้กำกับการสถานีตำรวจมีอำนาจเพิกถอนคำสั่งปรับหลังออก พหน.2-1 แล้ว',
+      );
+    }
+
+    const reason = dto.reason.trim();
     await this.prisma.fineCase.update({
       where: { id },
       data: {
         status: CaseStatus.DISMISSED,
-        dismissReason: dto.reason.trim(),
+        dismissReason: reason,
       },
     });
 
     await this.auditService.record({
       caseId: id,
       actorId: user.sub,
-      action: 'CASE_DISMISSED',
+      action: isPostOrderRevocation
+        ? 'ORDER_REVOKED_DISMISSED'
+        : 'CASE_DISMISSED',
       before: { status: fineCase.status },
-      after: { status: CaseStatus.DISMISSED, reason: dto.reason.trim() },
+      after: { status: CaseStatus.DISMISSED, reason },
+      ipAddress,
+    });
+
+    return this.casesService.findOne(id, user);
+  }
+
+  async cancelCase(
+    id: string,
+    dto: CancelCaseDto,
+    user: AuthUserPayload,
+    ipAddress?: string,
+  ) {
+    const fineCase = await this.casesService.findOne(id, user);
+    if (fineCase.status !== CaseStatus.DRAFT) {
+      throw new BadRequestException(
+        'สามารถยกเลิกสำนวนได้เฉพาะสำนวนในสถานะร่างสำนวน (DRAFT) ที่ยังไม่ได้ออก พหน.1 เท่านั้น',
+      );
+    }
+    assertValidTransition(fineCase.status, CaseStatus.CANCELLED);
+
+    const reason = dto.reason.trim();
+    await this.prisma.fineCase.update({
+      where: { id },
+      data: {
+        status: CaseStatus.CANCELLED,
+        dismissReason: reason,
+      },
+    });
+
+    await this.auditService.record({
+      caseId: id,
+      actorId: user.sub,
+      action: 'CASE_CANCELLED',
+      before: { status: fineCase.status },
+      after: { status: CaseStatus.CANCELLED, reason },
       ipAddress,
     });
 
@@ -381,12 +453,38 @@ export class CaseWorkflowService {
         (sum, p) => sum + Math.round(p.amount * 100),
         0,
       );
+      const remainingSatang = Math.max(0, fineSatang - paidSatang);
       const totalAfterSatang = paidSatang + paySatang;
 
       if (totalAfterSatang > fineSatang) {
         throw new BadRequestException(
           `ยอดชำระรวม (${(totalAfterSatang / 100).toFixed(2)}) เกินยอดค่าปรับเป็นพินัย (${(fineSatang / 100).toFixed(2)})`,
         );
+      }
+
+      if (dto.paymentType === 'FULL' && paySatang !== remainingSatang) {
+        throw new BadRequestException(
+          `การรับชำระเต็มจำนวน (FULL) ต้องมียอดชำระเท่ากับยอดคงค้างทั้งหมด (${(remainingSatang / 100).toFixed(2)} บาท)`,
+        );
+      }
+
+      if (dto.paymentType === 'INSTALLMENT') {
+        const instNo = dto.installmentNo ?? 1;
+        const totalInst = dto.totalInstallments ?? 1;
+        if (instNo > totalInst) {
+          throw new BadRequestException(
+            `ลำดับงวดที่ชำระ (${instNo}) ต้องไม่เกินจำนวนงวดทั้งหมด (${totalInst})`,
+          );
+        }
+        const hasApprovedInstallmentPlan =
+          currentCase.status === CaseStatus.INSTALLMENT_ACTIVE ||
+          currentCase.installmentRequestStatus === 'APPROVED' ||
+          currentCase.installments.length > 0;
+        if (!hasApprovedInstallmentPlan) {
+          throw new BadRequestException(
+            'ไม่สามารถรับชำระแบบผ่อนชำระได้ กรุณาให้หัวหน้างานจราจรอนุมัติแผนผ่อนชำระก่อน',
+          );
+        }
       }
 
       const paidSoFar = paidSatang / 100;
@@ -434,6 +532,20 @@ export class CaseWorkflowService {
         );
       }
 
+      const trimmedRef = dto.referenceNo.trim();
+      const duplicateReceipt = await tx.paymentRecord.findFirst({
+        where: {
+          referenceNo: trimmedRef,
+          case: { stationId: currentCase.stationId },
+        },
+        select: { id: true, case: { select: { caseNumber: true } } },
+      });
+      if (duplicateReceipt) {
+        throw new ConflictException(
+          `เลขที่ใบเสร็จ/เลขอ้างอิงการโอน (${trimmedRef}) ถูกบันทึกไว้แล้วในสำนวน ${duplicateReceipt.case.caseNumber}`,
+        );
+      }
+
       await tx.paymentRecord.create({
         data: {
           caseId: id,
@@ -442,12 +554,32 @@ export class CaseWorkflowService {
           totalInstallments: dto.totalInstallments ?? 1,
           amount: paySatang / 100,
           status: 'PAID',
-          referenceNo: dto.referenceNo.trim(),
+          referenceNo: trimmedRef,
           receiptVerificationCode,
           note: dto.note?.trim() || null,
           recordedById: user.sub,
         },
       });
+
+      if (
+        previousStatus === CaseStatus.PENDING_PROSECUTION_APPROVAL &&
+        nextStatus === CaseStatus.PAID_CLOSED
+      ) {
+        await tx.prosecutionApprovalStep.updateMany({
+          where: {
+            caseId: id,
+            status: {
+              in: [ApprovalStepStatus.WAITING, ApprovalStepStatus.PENDING],
+            },
+          },
+          data: {
+            status: ApprovalStepStatus.CANCELLED_BY_PAYMENT,
+            comment:
+              'ยุติคำขอส่งอัยการอัตโนมัติเนื่องจากผู้ถูกกล่าวหาชำระค่าปรับครบถ้วนแล้ว',
+            decidedAt: now,
+          },
+        });
+      }
 
       if (currentCase.installments.length > 0) {
         let cumulativeRequiredSatang = 0;
@@ -538,6 +670,11 @@ export class CaseWorkflowService {
     }
 
     const months = dto.approvedMonths ?? fineCase.installmentRequestMonths ?? 3;
+    if (remaining < 500) {
+      throw new BadRequestException(
+        'ยอดค่าปรับคงค้างต่ำกว่า 500 บาท ไม่เข้าเงื่อนไขการผ่อนชำระรายเดือน',
+      );
+    }
     if (months < 2 || months > 6) {
       throw new BadRequestException(
         'จำนวนงวดผ่อนชำระต้องอยู่ระหว่าง 2 ถึง 6 งวด',
@@ -563,6 +700,25 @@ export class CaseWorkflowService {
         status: 'PENDING',
       };
     });
+
+    const finalDueDate = scheduleItems[scheduleItems.length - 1].dueDate;
+    if (
+      fineCase.prescriptionDueAt &&
+      finalDueDate.getTime() > fineCase.prescriptionDueAt.getTime()
+    ) {
+      const maxAllowedMonths = Math.floor(
+        (fineCase.prescriptionDueAt.getTime() - now.getTime()) /
+          (30 * 86400000),
+      );
+      if (maxAllowedMonths < 2) {
+        throw new BadRequestException(
+          'ไม่สามารถอนุมัติแผนผ่อนชำระได้ เนื่องจากระยะเวลาที่เหลือก่อนครบอายุความคดี 1 ปี น้อยกว่า 60 วัน (ไม่เพียงพอสำหรับผ่อนชำระอย่างน้อย 2 งวด)',
+        );
+      }
+      throw new BadRequestException(
+        `แผนผ่อนชำระ ${months} งวด มีวันครบกำหนดงวดสุดท้ายเกินอายุความคดี 1 ปี (${fineCase.prescriptionDueAt.toISOString().slice(0, 10)}) กรุณาเลือกจำนวนงวดไม่เกิน ${maxAllowedMonths} งวด`,
+      );
+    }
 
     const decisionNote =
       dto.decisionNote?.trim() || `อนุมัติแผนผ่อนชำระ ${months} งวด รายเดือน`;
@@ -620,10 +776,23 @@ export class CaseWorkflowService {
     if (
       fineCase.status === CaseStatus.PAID_CLOSED ||
       fineCase.status === CaseStatus.DISMISSED ||
+      fineCase.status === CaseStatus.CANCELLED ||
       fineCase.status === CaseStatus.REFERRED_PROSECUTOR
     ) {
       throw new BadRequestException(
         'ไม่สามารถออกเอกสารฉบับปรับปรุงในสำนวนที่ปิดคดีหรือส่งอัยการแล้วได้',
+      );
+    }
+
+    if (
+      dto.docType === 'PHN_1' &&
+      (fineCase.orderIssuedAt !== null ||
+        fineCase.status === CaseStatus.ORDER_ISSUED ||
+        fineCase.status === CaseStatus.INSTALLMENT_ACTIVE ||
+        fineCase.status === CaseStatus.PENDING_PROSECUTION_APPROVAL)
+    ) {
+      throw new BadRequestException(
+        'ไม่สามารถออกหนังสือแจ้งข้อกล่าวหา พหน.1 ฉบับปรับปรุงได้ เนื่องจากสำนวนได้ออกคำสั่งปรับ พหน.2-1 แล้ว',
       );
     }
 
@@ -641,6 +810,18 @@ export class CaseWorkflowService {
     const basePrefix = dto.docType === 'PHN_1' ? 'พหน.1' : 'พหน.2-1';
     const docNumber = `${basePrefix}-${fineCase.caseNumber.replace('พน.', '').replace('/', '-')}-v${nextVersion}`;
     const verificationCode = generateVerificationCode();
+
+    let updatedExplanationDueAt = fineCase.explanationDueAt;
+    if (dto.docType === 'PHN_1' && dto.resetDueDays) {
+      updatedExplanationDueAt = calculateExplanationDueDate(
+        new Date(),
+        dto.resetDueDays,
+      );
+      await this.prisma.fineCase.update({
+        where: { id },
+        data: { explanationDueAt: updatedExplanationDueAt },
+      });
+    }
 
     await this.prisma.caseDocument.create({
       data: {
@@ -660,7 +841,7 @@ export class CaseWorkflowService {
           vehicleType: fineCase.vehicleType,
           location: fineCase.location,
           incidentAt: fineCase.incidentAt.toISOString(),
-          explanationDueAt: fineCase.explanationDueAt?.toISOString() ?? null,
+          explanationDueAt: updatedExplanationDueAt?.toISOString() ?? null,
           paymentDueAt: fineCase.paymentDueAt?.toISOString() ?? null,
         }),
         issuedById: user.sub,
@@ -681,5 +862,136 @@ export class CaseWorkflowService {
     });
 
     return this.casesService.findOne(id, user);
+  }
+
+  async recordDelivery(
+    id: string,
+    dto: RecordDeliveryDto,
+    user: AuthUserPayload,
+    ipAddress?: string,
+  ) {
+    const fineCase = await this.casesService.findOne(id, user);
+    const deliveredAt = new Date(dto.deliveredAt);
+    if (Number.isNaN(deliveredAt.getTime())) {
+      throw new BadRequestException('วันที่ผู้ถูกกล่าวหาได้รับเอกสารไม่ถูกต้อง');
+    }
+    if (deliveredAt.getTime() > Date.now() + 5 * 60 * 1000) {
+      throw new BadRequestException('วันที่ได้รับเอกสารต้องไม่เป็นเวลาในอนาคต');
+    }
+
+    if (dto.docType === 'PHN_1') {
+      if (fineCase.status !== CaseStatus.NOTICE_ISSUED || !fineCase.noticeIssuedAt) {
+        throw new BadRequestException(
+          'สามารถบันทึกวันรับเอกสาร พหน.1 (ป.133 ก.) ได้เฉพาะสำนวนที่อยู่ในสถานะออกหนังสือแจ้งข้อกล่าวหาแล้วเท่านั้น',
+        );
+      }
+      if (deliveredAt.getTime() < fineCase.noticeIssuedAt.getTime() - 86400000) {
+        throw new BadRequestException(
+          'วันที่ได้รับเอกสารต้องไม่ก่อนวันที่ออกหนังสือแจ้งข้อกล่าวหา พหน.1',
+        );
+      }
+      const nextExplanationDueAt = calculateExplanationDueDate(deliveredAt, 30);
+      await this.prisma.fineCase.update({
+        where: { id },
+        data: {
+          noticeDeliveredAt: deliveredAt,
+          explanationDueAt: nextExplanationDueAt,
+          ...(dto.postalTrackingNo?.trim()
+            ? { postalTrackingNo: dto.postalTrackingNo.trim() }
+            : {}),
+        },
+      });
+      await this.auditService.record({
+        caseId: id,
+        actorId: user.sub,
+        action: 'DOCUMENT_DELIVERY_RECORDED',
+        before: {
+          docType: 'PHN_1',
+          explanationDueAt: fineCase.explanationDueAt?.toISOString() ?? null,
+        },
+        after: {
+          docType: 'PHN_1',
+          deliveredAt: deliveredAt.toISOString(),
+          explanationDueAt: nextExplanationDueAt.toISOString(),
+          postalTrackingNo: dto.postalTrackingNo?.trim() || null,
+        },
+        ipAddress,
+      });
+    } else {
+      if (fineCase.status !== CaseStatus.ORDER_ISSUED || !fineCase.orderIssuedAt) {
+        throw new BadRequestException(
+          'สามารถบันทึกวันรับเอกสาร พหน.2-1 (ป.133 ก.) ได้เฉพาะสำนวนที่อยู่ในสถานะออกคำสั่งปรับแล้วเท่านั้น',
+        );
+      }
+      if (deliveredAt.getTime() < fineCase.orderIssuedAt.getTime() - 86400000) {
+        throw new BadRequestException(
+          'วันที่ได้รับเอกสารต้องไม่ก่อนวันที่ออกคำสั่งปรับ พหน.2-1',
+        );
+      }
+      const nextPaymentDueAt = calculatePaymentDueDate(deliveredAt, 30);
+      await this.prisma.fineCase.update({
+        where: { id },
+        data: {
+          orderDeliveredAt: deliveredAt,
+          paymentDueAt: nextPaymentDueAt,
+          ...(dto.postalTrackingNo?.trim()
+            ? { postalTrackingNo: dto.postalTrackingNo.trim() }
+            : {}),
+        },
+      });
+      await this.auditService.record({
+        caseId: id,
+        actorId: user.sub,
+        action: 'DOCUMENT_DELIVERY_RECORDED',
+        before: {
+          docType: 'PHN_2_1',
+          paymentDueAt: fineCase.paymentDueAt?.toISOString() ?? null,
+        },
+        after: {
+          docType: 'PHN_2_1',
+          deliveredAt: deliveredAt.toISOString(),
+          paymentDueAt: nextPaymentDueAt.toISOString(),
+          postalTrackingNo: dto.postalTrackingNo?.trim() || null,
+        },
+        ipAddress,
+      });
+    }
+
+    return this.casesService.findOne(id, user);
+  }
+
+  async batchIssueNotice(
+    dto: BatchIssueNoticeDto,
+    user: AuthUserPayload,
+    ipAddress?: string,
+  ) {
+    const uniqueIds = Array.from(new Set(dto.caseIds));
+    const succeeded: Array<{ id: string; caseNumber: string }> = [];
+    const failed: Array<{ id: string; reason: string }> = [];
+
+    for (const caseId of uniqueIds) {
+      try {
+        const updated = await this.issueNotice(
+          caseId,
+          { explanationDays: dto.explanationDays ?? 30 },
+          user,
+          ipAddress,
+        );
+        succeeded.push({ id: updated.id, caseNumber: updated.caseNumber });
+      } catch (err) {
+        failed.push({
+          id: caseId,
+          reason:
+            err instanceof Error ? err.message : 'ไม่สามารถออก พหน.1 ได้',
+        });
+      }
+    }
+
+    return {
+      succeededCount: succeeded.length,
+      failedCount: failed.length,
+      succeeded,
+      failed,
+    };
   }
 }

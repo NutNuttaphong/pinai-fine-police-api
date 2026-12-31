@@ -7,21 +7,31 @@ const prisma = new PrismaClient();
 async function main() {
   const stationBkk = await prisma.policeStation.upsert({
     where: { code: 'STN-10101' },
-    update: {},
+    update: {
+      address: '266 ถนนพระรามที่ 1 แขวงปทุมวัน เขตปทุมวัน กรุงเทพมหานคร 10330',
+      phone: '02-215-2991',
+    },
     create: {
       code: 'STN-10101',
       name: 'สน.ปทุมวัน',
       province: 'กรุงเทพมหานคร',
+      address: '266 ถนนพระรามที่ 1 แขวงปทุมวัน เขตปทุมวัน กรุงเทพมหานคร 10330',
+      phone: '02-215-2991',
     },
   });
 
   const stationCm = await prisma.policeStation.upsert({
     where: { code: 'STN-50101' },
-    update: {},
+    update: {
+      address: '1 ถนนราชดำเนิน ตำบลศรีภูมิ อำเภอเมืองเชียงใหม่ จังหวัดเชียงใหม่ 50200',
+      phone: '053-276-040',
+    },
     create: {
       code: 'STN-50101',
       name: 'สภ.เมืองเชียงใหม่',
       province: 'เชียงใหม่',
+      address: '1 ถนนราชดำเนิน ตำบลศรีภูมิ อำเภอเมืองเชียงใหม่ จังหวัดเชียงใหม่ 50200',
+      phone: '053-276-040',
     },
   });
 

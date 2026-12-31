@@ -34,6 +34,9 @@ import { Permission } from '../../common/constants/permissions.constants';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthUserPayload } from '../../common/constants/domain.constants';
 import {
+  BatchImportCasesDto,
+  BatchIssueNoticeDto,
+  CancelCaseDto,
   CreateCaseDto,
   DecideApprovalStepDto,
   DecideInstallmentPlanDto,
@@ -41,6 +44,7 @@ import {
   IssueNoticeDto,
   IssueOrderDto,
   QueryCasesDto,
+  RecordDeliveryDto,
   RecordPaymentDto,
   ReferProsecutorDto,
   ReissueDocumentDto,
@@ -70,6 +74,46 @@ export class CasesController {
   @ApiOperation({ summary: 'ค้นหาและแสดงรายการสำนวนพินัยจราจร' })
   findAll(@Query() query: QueryCasesDto, @CurrentUser() user: AuthUserPayload) {
     return this.casesService.findAll(query, user);
+  }
+
+  @Get('export')
+  @RequirePermissions(Permission.REPORT_VIEW)
+  @ApiOperation({ summary: 'ส่งออกทะเบียนสำนวนพินัยเป็นไฟล์ CSV (ปกปิดเลขบัตร ปชช. ตาม PDPA และบันทึก Audit Log)' })
+  async exportCsv(
+    @Query() query: QueryCasesDto,
+    @CurrentUser() user: AuthUserPayload,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const csv = await this.casesService.exportCsv(query, user, req.ip);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="pinai-cases-${new Date().toISOString().slice(0, 10)}.csv"`,
+    );
+    res.send(csv);
+  }
+
+  @Post('batch/issue-notice')
+  @RequirePermissions(Permission.NOTICE_ISSUE)
+  @ApiOperation({ summary: 'ออกหนังสือแจ้งข้อกล่าวหา พหน.1 แบบกลุ่ม (สูงสุด 50 สำนวน)' })
+  batchIssueNotice(
+    @Body() dto: BatchIssueNoticeDto,
+    @CurrentUser() user: AuthUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.workflowService.batchIssueNotice(dto, user, req.ip);
+  }
+
+  @Post('batch/import')
+  @RequirePermissions(Permission.CASE_CREATE)
+  @ApiOperation({ summary: 'นำเข้าร่างสำนวนจากข้อมูล PTM CSV แบบกลุ่ม (สูงสุด 100 แถว)' })
+  batchImport(
+    @Body() dto: BatchImportCasesDto,
+    @CurrentUser() user: AuthUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.casesService.batchImport(dto, user, req.ip);
   }
 
   @Get(':id')
@@ -180,6 +224,20 @@ export class CasesController {
     return this.workflowService.dismissCase(id, dto, user, req.ip);
   }
 
+  @Post(':id/cancel')
+  @RequirePermissions(Permission.CASE_EDIT)
+  @ApiOperation({
+    summary: 'ยกเลิกสำนวนร่างที่บันทึกผิดพลาดก่อนออก พหน.1 (เก็บประวัติ Audit Log ถาวร)',
+  })
+  cancelCase(
+    @Param('id') id: string,
+    @Body() dto: CancelCaseDto,
+    @CurrentUser() user: AuthUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.workflowService.cancelCase(id, dto, user, req.ip);
+  }
+
   @Post(':id/payments')
   @RequirePermissions(Permission.PAYMENT_RECORD)
   @ApiOperation({ summary: 'บันทึกการชำระค่าปรับหรือผ่อนชำระ (เฉพาะเจ้าหน้าที่การเงิน)' })
@@ -273,6 +331,20 @@ export class CasesController {
     @Req() req: Request,
   ) {
     return this.workflowService.reissueDocument(id, dto, user, req.ip);
+  }
+
+  @Post(':id/record-delivery')
+  @RequirePermissions(Permission.CASE_EDIT)
+  @ApiOperation({
+    summary: 'บันทึกวันที่ผู้ถูกกล่าวหาได้รับเอกสารตามใบตอบรับไปรษณีย์ (ป.133 ก.) เพื่อคำนวณกรอบเวลา 30 วันใหม่',
+  })
+  recordDelivery(
+    @Param('id') id: string,
+    @Body() dto: RecordDeliveryDto,
+    @CurrentUser() user: AuthUserPayload,
+    @Req() req: Request,
+  ) {
+    return this.workflowService.recordDelivery(id, dto, user, req.ip);
   }
 
   @Post(':id/evidences')

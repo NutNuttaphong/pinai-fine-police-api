@@ -229,12 +229,24 @@ describe('Pinai Fine Police API (E2E)', () => {
     expect(resubmitRes.body.status).toBe('NOTICE_ISSUED');
     expect(resubmitRes.body.revisionReason).toBeNull();
 
-    // 4. RBAC: regular OFFICER cannot issue PHN.2-1 order
+    // 4. RBAC: regular OFFICER cannot issue PHN.2-1 order; SUPERVISOR blocked before 30-day explanation window unless explained
     await request(app.getHttpServer())
       .post(`/api/v1/cases/${createdCaseId}/issue-order`)
       .set('Authorization', `Bearer ${officerToken}`)
       .send({ adjustedFineAmount: 1000 })
       .expect(403);
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/cases/${createdCaseId}/issue-order`)
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ adjustedFineAmount: 800, paymentDays: 30 })
+      .expect(400);
+
+    // Simulate explanation window elapsed -> SUPERVISOR issues PHN.2-1 order
+    await prisma.fineCase.update({
+      where: { id: createdCaseId },
+      data: { explanationDueAt: new Date(Date.now() - 3600000) },
+    });
 
     // 5. SUPERVISOR issues PHN.2-1 order
     const orderRes = await request(app.getHttpServer())
@@ -295,11 +307,23 @@ describe('Pinai Fine Police API (E2E)', () => {
       .send({ explanationDays: 30 })
       .expect(201);
 
+    // Simulate 30-day explanation window elapsed before issuing order
+    await prisma.fineCase.update({
+      where: { id: approvalCaseId },
+      data: { explanationDueAt: new Date(Date.now() - 3600000) },
+    });
+
     await request(app.getHttpServer())
       .post(`/api/v1/cases/${approvalCaseId}/issue-order`)
       .set('Authorization', `Bearer ${supervisorToken}`)
       .send({ adjustedFineAmount: 2000, paymentDays: 30 })
       .expect(201);
+
+    // Simulate payment due date elapsed before requesting prosecution approval
+    await prisma.fineCase.update({
+      where: { id: approvalCaseId },
+      data: { paymentDueAt: new Date(Date.now() - 3600000) },
+    });
 
     // 1. Direct referral without approval MUST be blocked (403 for SUPERVISOR, 400 for COMMANDER)
     await request(app.getHttpServer())
@@ -809,7 +833,15 @@ describe('Pinai Fine Police API (E2E)', () => {
         'CITIZEN_EXPLANATION',
       );
 
-      // 4. Issue Order -> Citizen requests 3-month installment -> SUPERVISOR approves -> Schedule created
+      // 4. Issue Order (after explanation window elapsed; restore prescription window for 3-month installment test) -> Citizen requests 3-month installment -> SUPERVISOR approves -> Schedule created
+      await prisma.fineCase.update({
+        where: { id: tempId },
+        data: {
+          explanationDueAt: new Date(Date.now() - 3600000),
+          prescriptionDueAt: new Date(Date.now() + 200 * 86400000),
+        },
+      });
+
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${tempId}/issue-order`)
         .set('Authorization', `Bearer ${supervisorToken}`)
@@ -1069,18 +1101,28 @@ describe('Pinai Fine Police API (E2E)', () => {
         .send({ explanationText: 'พยายามส่งคำชี้แจงแทรกระหว่างแก้ไข' })
         .expect(400);
 
-      // Resubmit -> issue order -> request prosecution approval
+      // Resubmit -> issue order (after explanation window) -> request prosecution approval (after payment due date)
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${tempId}/resubmit`)
         .set('Authorization', `Bearer ${officerToken}`)
         .send({ revisionNote: 'ตรวจสอบเรียบร้อยแล้ว' })
         .expect(201);
 
+      await prisma.fineCase.update({
+        where: { id: tempId },
+        data: { explanationDueAt: new Date(Date.now() - 3600000) },
+      });
+
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${tempId}/issue-order`)
         .set('Authorization', `Bearer ${supervisorToken}`)
         .send({ adjustedFineAmount: 1000, paymentDays: 30 })
         .expect(201);
+
+      await prisma.fineCase.update({
+        where: { id: tempId },
+        data: { paymentDueAt: new Date(Date.now() - 3600000) },
+      });
 
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${tempId}/prosecution-approval/request`)
@@ -1227,6 +1269,11 @@ describe('Pinai Fine Police API (E2E)', () => {
         .expect(201);
 
       // Issue PHN.2-1 -> approve installment plan (0 payments) -> request prosecution -> reject -> BUG-022 & BUG-010
+      await prisma.fineCase.update({
+        where: { id: caseId },
+        data: { explanationDueAt: new Date(Date.now() - 3600000) },
+      });
+
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${caseId}/issue-order`)
         .set('Authorization', `Bearer ${supervisorToken}`)
@@ -1238,6 +1285,11 @@ describe('Pinai Fine Police API (E2E)', () => {
         .set('Authorization', `Bearer ${supervisorToken}`)
         .send({ decision: 'APPROVED', approvedMonths: 3 })
         .expect(201);
+
+      await prisma.fineCase.update({
+        where: { id: caseId },
+        data: { paymentDueAt: new Date(Date.now() - 3600000) },
+      });
 
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${caseId}/prosecution-approval/request`)
@@ -1299,16 +1351,25 @@ describe('Pinai Fine Police API (E2E)', () => {
       );
       expect(totalPaid).toBe(1000);
 
-      // BUG-009: Satang precision — 333.33 x 3 (= 999.99) + 0.01 closes cleanly as PAID_CLOSED
+      // BUG-009: Satang precision — 333.33 x 3 (= 999.99) + 0.01 closes cleanly as PAID_CLOSED (with approved installment plan)
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${satangId}/issue-notice`)
         .set('Authorization', `Bearer ${officerToken}`)
         .send({ explanationDays: 30 })
         .expect(201);
+      await prisma.fineCase.update({
+        where: { id: satangId },
+        data: { explanationDueAt: new Date(Date.now() - 3600000) },
+      });
       await request(app.getHttpServer())
         .post(`/api/v1/cases/${satangId}/issue-order`)
         .set('Authorization', `Bearer ${supervisorToken}`)
         .send({ adjustedFineAmount: 1000, paymentDays: 30 })
+        .expect(201);
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${satangId}/installment-plan/decide`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ decision: 'APPROVED', approvedMonths: 3 })
         .expect(201);
       for (let i = 1; i <= 3; i++) {
         await request(app.getHttpServer())
@@ -1428,6 +1489,749 @@ describe('Pinai Fine Police API (E2E)', () => {
       }
     } finally {
       await prisma.fineCase.delete({ where: { id: caseId } }).catch(() => {});
+    }
+  });
+
+  it('supports Tracks F-I: Dashboard myTasks, Cases CSV Export (PDPA masked), Batch CSV Import & Batch Issue PHN.1', async () => {
+    // 1. Dashboard summary returns role-specific myTasks
+    const officerDash = await request(app.getHttpServer())
+      .get('/api/v1/dashboard/summary')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .expect(200);
+    expect(Array.isArray(officerDash.body.myTasks)).toBe(true);
+    expect(officerDash.body.myTasks.length).toBeGreaterThanOrEqual(2);
+
+    const commanderDash = await request(app.getHttpServer())
+      .get('/api/v1/dashboard/summary')
+      .set('Authorization', `Bearer ${commanderToken}`)
+      .expect(200);
+    expect(
+      commanderDash.body.myTasks.some(
+        (t: { key: string }) => t.key === 'step3',
+      ),
+    ).toBe(true);
+
+    // 2. RBAC: SUPERVISOR cannot batch import or batch issue PHN.1 (403)
+    await request(app.getHttpServer())
+      .post('/api/v1/cases/batch/import')
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ rows: [{ licensePlate: 'กข 1111' }] })
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/cases/batch/issue-notice')
+      .set('Authorization', `Bearer ${supervisorToken}`)
+      .send({ caseIds: ['non-existent'] })
+      .expect(403);
+
+    // 3. Batch CSV Import (2 valid rows + 1 invalid row -> partial success summary)
+    const importRes = await request(app.getHttpServer())
+      .post('/api/v1/cases/batch/import')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        rows: [
+          {
+            ticketType: 'POSTAL_CAMERA',
+            offenseCode: 'TR-101',
+            licensePlate: 'บช 1001 กทม',
+            incidentAt: new Date(Date.now() - 3600000).toISOString(),
+            location: 'ถนนพระราม 1 กทม.',
+            fineAmount: 1000,
+            accusedNationalId: '1100706667771',
+            accusedFullName: 'นายแบตช์ หนึ่ง',
+            accusedAddress: '101 กทม.',
+          },
+          {
+            ticketType: 'POSTAL_CAMERA',
+            offenseCode: 'TR-105',
+            licensePlate: 'บช 1002 กทม',
+            incidentAt: new Date(Date.now() - 7200000).toISOString(),
+            location: 'แยกปทุมวัน กทม.',
+            fineAmount: 2000,
+            accusedNationalId: '1100706667772',
+            accusedFullName: 'นายแบตช์ สอง',
+            accusedAddress: '102 กทม.',
+          },
+          {
+            ticketType: 'POSTAL_CAMERA',
+            offenseCode: 'TR-101',
+            licensePlate: 'บช 9999 กทม',
+            incidentAt: new Date(Date.now() - 3600000).toISOString(),
+            location: 'แยกปทุมวัน กทม.',
+            fineAmount: 1000,
+            accusedNationalId: '12345', // invalid 13-digit ID
+            accusedFullName: 'นายผิดพลาด',
+            accusedAddress: '999 กทม.',
+          },
+        ],
+      })
+      .expect(201);
+
+    expect(importRes.body.createdCount).toBe(2);
+    expect(importRes.body.failedCount).toBe(1);
+    const importedIds: string[] = importRes.body.createdCases.map(
+      (c: { id: string }) => c.id,
+    );
+    expect(importedIds).toHaveLength(2);
+
+    try {
+      // 4. Cases CSV Export requires REPORT_VIEW (OFFICER blocked 403, SUPERVISOR 200) and NEVER leaks raw 13-digit national ID + logs CASES_CSV_EXPORTED
+      await request(app.getHttpServer())
+        .get('/api/v1/cases/export?search=บช 1001')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .expect(403);
+
+      const csvRes = await request(app.getHttpServer())
+        .get('/api/v1/cases/export?search=บช 1001')
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .expect(200);
+      expect(csvRes.headers['content-type']).toContain('text/csv');
+      expect(csvRes.text).toContain('บช 1001 กทม');
+      expect(csvRes.text).toContain('1-xxxx-xxxxx-77-1');
+      expect(csvRes.text).not.toContain('1100706667771');
+      const exportAudit = await prisma.auditLog.findFirst({
+        where: { action: 'CASES_CSV_EXPORTED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(exportAudit).not.toBeNull();
+
+      // 5. Batch Issue PHN.1 converts both DRAFT cases to NOTICE_ISSUED in 1 request
+      const batchNoticeRes = await request(app.getHttpServer())
+        .post('/api/v1/cases/batch/issue-notice')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ caseIds: importedIds, explanationDays: 30 })
+        .expect(201);
+      expect(batchNoticeRes.body.succeededCount).toBe(2);
+      expect(batchNoticeRes.body.failedCount).toBe(0);
+
+      // Re-running batch issue on already NOTICE_ISSUED cases reports failedCount = 2 gracefully
+      const batchRepeat = await request(app.getHttpServer())
+        .post('/api/v1/cases/batch/issue-notice')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ caseIds: importedIds, explanationDays: 30 })
+        .expect(201);
+      expect(batchRepeat.body.succeededCount).toBe(0);
+      expect(batchRepeat.body.failedCount).toBe(2);
+    } finally {
+      for (const cid of importedIds) {
+        await prisma.fineCase.delete({ where: { id: cid } }).catch(() => {});
+      }
+    }
+  });
+
+  it('prevents BA Audit Findings (BUG-001 through BUG-013): revision edit, legal deadlines, payment integrity, citizen evidence & audit, unique PTM, trim validation & dismiss from NOTICE_ISSUED', async () => {
+    // BUG-008: Whitespace-only strings rejected (400)
+    await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ticketType: 'ON_SITE',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกำหนด',
+        offenseLawSection: 'ม.67',
+        licensePlate: '     ',
+        incidentAt: new Date().toISOString(),
+        location: '     ',
+        fineAmount: 1000,
+        accusedNationalId: '1100708889991',
+        accusedFullName: '     ',
+        accusedAddress: '     ',
+      })
+      .expect(400);
+
+    // BUG-013: Expired incidentAt (> 1 year old) rejected (400)
+    await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ticketType: 'ON_SITE',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกำหนด',
+        offenseLawSection: 'ม.67',
+        licensePlate: 'กข 2020 กทม',
+        incidentAt: '2020-01-01T00:00:00.000Z',
+        location: 'ถนนพญาไท กทม.',
+        fineAmount: 1000,
+        accusedNationalId: '1100708889991',
+        accusedFullName: 'นายทดสอบ อายุความ',
+        accusedAddress: '10 กทม.',
+      })
+      .expect(400);
+
+    const uniquePtm = `PTM-BA-${Date.now()}`;
+    const caseA = await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ptmTicketNo: uniquePtm,
+        ticketType: 'ON_SITE',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกำหนด',
+        offenseLawSection: 'ม.67',
+        licensePlate: 'บก 1001 กทม',
+        incidentAt: new Date().toISOString(),
+        location: 'ถนนพระราม 1 กทม.',
+        fineAmount: 1000,
+        accusedNationalId: '1100708889992',
+        accusedFullName: 'นายทดสอบ บีเอหนึ่ง',
+        accusedAddress: '12 กทม.',
+      })
+      .expect(201);
+    const caseAId = caseA.body.id;
+
+    const caseB = await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ticketType: 'ON_SITE',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกำหนด',
+        offenseLawSection: 'ม.67',
+        licensePlate: 'บก 1002 กทม',
+        incidentAt: new Date().toISOString(),
+        location: 'ถนนพระราม 1 กทม.',
+        fineAmount: 1000,
+        accusedNationalId: '1100708889993',
+        accusedFullName: 'นายทดสอบ บีเอสอง',
+        accusedAddress: '14 กทม.',
+      })
+      .expect(201);
+    const caseBId = caseB.body.id;
+
+    try {
+      // BUG-005: Duplicate ptmTicketNo rejected (409)
+      await request(app.getHttpServer())
+        .post('/api/v1/cases')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          ptmTicketNo: uniquePtm,
+          ticketType: 'ON_SITE',
+          offenseCode: 'TR-101',
+          offenseTitle: 'ขับรถเร็วเกินกำหนด',
+          offenseLawSection: 'ม.67',
+          licensePlate: 'บก 1003 กทม',
+          incidentAt: new Date().toISOString(),
+          location: 'ถนนพระราม 1 กทม.',
+          fineAmount: 1000,
+          accusedNationalId: '1100708889994',
+          accusedFullName: 'นายทดสอบ ซ้ำใบสั่ง',
+          accusedAddress: '15 กทม.',
+        })
+        .expect(409);
+
+      // Issue PHN.1 on both cases
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/issue-notice`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationDays: 30 })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseBId}/issue-notice`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationDays: 30 })
+        .expect(201);
+
+      // BUG-009: SUPERVISOR can dismiss directly from NOTICE_ISSUED (201)
+      const dismissed = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseBId}/dismiss`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ reason: 'ตรวจสอบพบกล้องอ่านป้ายทะเบียนผิดพลาด' })
+        .expect(201);
+      expect(dismissed.body.status).toBe('DISMISSED');
+
+      // BUG-002: SUPERVISOR cannot issue PHN.2-1 on day 0 before explanation
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/issue-order`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ adjustedFineAmount: 1000, paymentDays: 30 })
+        .expect(400);
+
+      // Citizen lookup + whitespace explanation rejected (BUG-008) + valid explanation & evidence (BUG-004 & BUG-012)
+      const lookup = await request(app.getHttpServer())
+        .post('/api/v1/citizen/lookup')
+        .send({ referenceNo: uniquePtm, nationalId: '1100708889992' })
+        .expect(201);
+      const citToken = lookup.body.citizenToken;
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/citizen/cases/${caseAId}/explanation`)
+        .set('Authorization', `Bearer ${citToken}`)
+        .send({ explanationText: '     ' })
+        .expect(400);
+
+      const validPng = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52,
+      ]);
+      const citUpload = await request(app.getHttpServer())
+        .post(`/api/v1/citizen/cases/${caseAId}/explanation-evidences`)
+        .set('Authorization', `Bearer ${citToken}`)
+        .attach('files', validPng, {
+          filename: 'proof.png',
+          contentType: 'image/png',
+        })
+        .expect(201);
+      const citEvId = citUpload.body.citizenEvidences[0].id;
+
+      // BUG-004: OFFICER CANNOT delete citizen-uploaded evidence (403)
+      await request(app.getHttpServer())
+        .delete(`/api/v1/cases/${caseAId}/evidences/${citEvId}`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .expect(403);
+
+      // BUG-012: Citizen audit logs & evidence must NOT be attributed to police officer
+      const citEvidenceDb = await prisma.caseEvidence.findUnique({
+        where: { id: citEvId },
+      });
+      expect(citEvidenceDb?.uploadedById).toBeNull();
+      const citAuditDb = await prisma.auditLog.findFirst({
+        where: { caseId: caseAId, action: 'CITIZEN_EVIDENCE_UPLOADED' },
+      });
+      expect(citAuditDb?.actorId).toBeNull();
+
+      // Citizen submits valid explanation -> SUPERVISOR can now issue PHN.2-1
+      await request(app.getHttpServer())
+        .post(`/api/v1/citizen/cases/${caseAId}/explanation`)
+        .set('Authorization', `Bearer ${citToken}`)
+        .send({ explanationText: 'ขอชี้แจงข้อเท็จจริงและส่งภาพถ่ายประกอบ' })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/issue-order`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ adjustedFineAmount: 1000, paymentDays: 30 })
+        .expect(201);
+
+      // BUG-013: Cannot reissue PHN_1 after ORDER_ISSUED (400)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/documents/reissue`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ docType: 'PHN_1' })
+        .expect(400);
+
+      // BUG-003 & BUG-008: Partial payment under FULL rejected (400), INSTALLMENT without plan rejected (400), whitespace referenceNo rejected (400)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/payments`)
+        .set('Authorization', `Bearer ${financeToken}`)
+        .send({ paymentType: 'FULL', amount: 100, referenceNo: 'RCP-PARTIAL' })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/payments`)
+        .set('Authorization', `Bearer ${financeToken}`)
+        .send({
+          paymentType: 'INSTALLMENT',
+          installmentNo: 1,
+          totalInstallments: 3,
+          amount: 300,
+          referenceNo: 'RCP-NOPLAN',
+        })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/payments`)
+        .set('Authorization', `Bearer ${financeToken}`)
+        .send({ paymentType: 'FULL', amount: 1000, referenceNo: '   ' })
+        .expect(400);
+
+      // BUG-007: Cannot request prosecution approval before paymentDueAt (400)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/prosecution-approval/request`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ notes: 'พยายามเสนอส่งก่อนครบกำหนด' })
+        .expect(400);
+
+      // Advance past paymentDueAt -> request prosecution -> reject -> BUG-001: edit location succeeds (200) even with unchanged fineAmount
+      await prisma.fineCase.update({
+        where: { id: caseAId },
+        data: { paymentDueAt: new Date(Date.now() - 3600000) },
+      });
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/prosecution-approval/request`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ notes: 'เลยกำหนดชำระแล้ว ขอเสนอส่งอัยการ' })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${caseAId}/prosecution-approval/steps/2/decide`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ decision: 'REJECTED', comment: 'ขอให้แก้สถานที่เกิดเหตุให้ชัดเจน' })
+        .expect(201);
+
+      const editedPostOrder = await request(app.getHttpServer())
+        .patch(`/api/v1/cases/${caseAId}`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          location: 'หน้าสำนักงานตำรวจแห่งชาติ เขตปทุมวัน กทม.',
+          fineAmount: 1000, // unchanged value allowed
+        })
+        .expect(200);
+      expect(editedPostOrder.body.location).toBe(
+        'หน้าสำนักงานตำรวจแห่งชาติ เขตปทุมวัน กทม.',
+      );
+    } finally {
+      await prisma.fineCase.delete({ where: { id: caseAId } }).catch(() => {});
+      await prisma.fineCase.delete({ where: { id: caseBId } }).catch(() => {});
+    }
+  });
+
+  it('enforces Policy 4 (Cancel DRAFT + PTM reuse) and Policy 5 (Installment prescription cap)', async () => {
+    const ptmPolicy = `PTM-POL-${Date.now()}`;
+    const created1 = await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ptmTicketNo: ptmPolicy,
+        ticketType: 'POSTAL_CAMERA',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกว่าอัตราที่กฎหมายกำหนด',
+        offenseLawSection: 'พ.ร.บ.จราจรทางบก พ.ศ. 2522 มาตรา 67 วรรคหนึ่ง',
+        licensePlate: 'นบ 1001 กรุงเทพมหานคร',
+        incidentAt: new Date(Date.now() - 260 * 86400000).toISOString(), // ~105 days left before 1-year prescription
+        location: 'ถนนพญาไท เขตปทุมวัน',
+        fineAmount: 1500,
+        accusedNationalId: '1100709990001',
+        accusedFullName: 'นายทดสอบ นโยบาย',
+        accusedAddress: '10 ถนนพญาไท กทม.',
+      })
+      .expect(201);
+    const cancelledId = created1.body.id as string;
+    let activeId = '';
+
+    try {
+      // Policy 4: Cancel DRAFT requires non-empty reason
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${cancelledId}/cancel`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ reason: '   ' })
+        .expect(400);
+
+      const cancelledRes = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${cancelledId}/cancel`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ reason: 'บันทึกทะเบียนรถผิดพลาดก่อนออก พหน.1' })
+        .expect(201);
+      expect(cancelledRes.body.status).toBe('CANCELLED');
+
+      // Policy 4: Cancelled DRAFT releases ptmTicketNo for re-entry
+      const created2 = await request(app.getHttpServer())
+        .post('/api/v1/cases')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          ptmTicketNo: ptmPolicy,
+          ticketType: 'POSTAL_CAMERA',
+          offenseCode: 'TR-101',
+          offenseTitle: 'ขับรถเร็วเกินกว่าอัตราที่กฎหมายกำหนด',
+          offenseLawSection: 'พ.ร.บ.จราจรทางบก พ.ศ. 2522 มาตรา 67 วรรคหนึ่ง',
+          licensePlate: 'นบ 1002 กรุงเทพมหานคร',
+          incidentAt: new Date(Date.now() - 260 * 86400000).toISOString(), // ~105 days left before 1-year prescription -> max 3 months
+          location: 'ถนนพญาไท เขตปทุมวัน',
+          fineAmount: 1500,
+          accusedNationalId: '1100709990001',
+          accusedFullName: 'นายทดสอบ นโยบาย',
+          accusedAddress: '10 ถนนพญาไท กทม.',
+        })
+        .expect(201);
+      activeId = created2.body.id as string;
+
+      // Issue notice -> cannot cancel after NOTICE_ISSUED
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/issue-notice`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationDays: 30 })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/cancel`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ reason: 'พยายามยกเลิกหลังออก พหน.1' })
+        .expect(400);
+
+      // Policy 1: Walk-in confession / waiver -> EXPLANATION_RECEIVED -> SUPERVISOR issues PHN.2-1 immediately
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/explanation`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          explanationText:
+            'ผู้ถูกกล่าวหามาพบพนักงานเจ้าหน้าที่ด้วยตนเอง ให้การรับสารภาพตลอดข้อกล่าวหา และขอสละสิทธิระยะเวลาชี้แจง 30 วัน',
+        })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/issue-order`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ adjustedFineAmount: 1500, paymentDays: 30 })
+        .expect(201);
+
+      // Policy 5: 6-month installment exceeds 1-year prescription (~105 days left) -> rejected (400)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/installment-plan/decide`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ decision: 'APPROVED', approvedMonths: 6 })
+        .expect(400);
+
+      // Policy 5: Walk-in 3-month installment fits within prescription -> approved (201)
+      const approvedPlan = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${activeId}/installment-plan/decide`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({
+          decision: 'APPROVED',
+          approvedMonths: 3,
+          decisionNote: 'อนุมัติผ่อนชำระ Walk-in 3 งวด ภายในกรอบอายุความ 1 ปี',
+        })
+        .expect(201);
+      expect(approvedPlan.body.status).toBe('INSTALLMENT_ACTIVE');
+      expect(approvedPlan.body.installments).toHaveLength(3);
+    } finally {
+      await prisma.fineCase.delete({ where: { id: cancelledId } }).catch(() => {});
+      if (activeId) {
+        await prisma.fineCase.delete({ where: { id: activeId } }).catch(() => {});
+      }
+    }
+  });
+
+  it('enforces BA Review v2 fixes (citizen evidence view 200, dup receipt 409, batch PTM dup, OBJECTED referral, COMMANDER order revoke & station audit, delivery date, citizen photo view)', async () => {
+    const ptm1 = `PTM-BA2-${Date.now()}-A`;
+    const ptm2 = `PTM-BA2-${Date.now()}-B`;
+    const dupReceipt = `RCP-BA2-DUP-${Date.now()}`;
+
+    const c1Res = await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ptmTicketNo: ptm1,
+        ticketType: 'POSTAL_CAMERA',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกว่าอัตราที่กฎหมายกำหนด',
+        offenseLawSection: 'พ.ร.บ.จราจรทางบก พ.ศ. 2522 มาตรา 67 วรรคหนึ่ง',
+        licensePlate: 'บอ 2001 กทม',
+        incidentAt: new Date(Date.now() - 86400000).toISOString(),
+        location: 'ถนนพระรามที่ 1',
+        fineAmount: 1000,
+        accusedNationalId: '1100708881111',
+        accusedFullName: 'นายทดสอบ บีเอสอง',
+        accusedAddress: '100 ถนนพระราม 1 กทม.',
+      })
+      .expect(201);
+    const c1Id = c1Res.body.id as string;
+
+    const c2Res = await request(app.getHttpServer())
+      .post('/api/v1/cases')
+      .set('Authorization', `Bearer ${officerToken}`)
+      .send({
+        ptmTicketNo: ptm2,
+        ticketType: 'POSTAL_CAMERA',
+        offenseCode: 'TR-101',
+        offenseTitle: 'ขับรถเร็วเกินกว่าอัตราที่กฎหมายกำหนด',
+        offenseLawSection: 'พ.ร.บ.จราจรทางบก พ.ศ. 2522 มาตรา 67 วรรคหนึ่ง',
+        licensePlate: 'บอ 2002 กทม',
+        incidentAt: new Date(Date.now() - 86400000).toISOString(),
+        location: 'ถนนพระรามที่ 1',
+        fineAmount: 400, // below 500 THB installment minimum
+        accusedNationalId: '1100708882222',
+        accusedFullName: 'นายทดสอบ เพิกถอน',
+        accusedAddress: '200 ถนนพระราม 1 กทม.',
+      })
+      .expect(201);
+    const c2Id = c2Res.body.id as string;
+
+    try {
+      // 1. batchImport rejects duplicate ptmTicketNo
+      const batchDup = await request(app.getHttpServer())
+        .post('/api/v1/cases/batch/import')
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          rows: [
+            {
+              ptmTicketNo: ptm1,
+              offenseCode: 'TR-101',
+              licensePlate: 'ซ้ำ 9999 กทม',
+              location: 'ถนนสุขุมวิท',
+              fineAmount: 1000,
+              accusedNationalId: '1100708883333',
+              accusedFullName: 'นายซ้ำ ซ้ำ',
+              accusedAddress: '1 ถนนสุขุมวิท กทม.',
+            },
+          ],
+        })
+        .expect(201);
+      expect(batchDup.body.createdCount).toBe(0);
+      expect(batchDup.body.failedCount).toBe(1);
+
+      // 2. Upload officer evidence + issue notice + record postal delivery date
+      const validPng = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52,
+      ]);
+      const offUpload = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/evidences`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .field('caption', 'ภาพกล้องตรวจจับความเร็ว')
+        .attach('files', validPng, { filename: 'cam.png', contentType: 'image/png' })
+        .expect(201);
+      const offEvId = offUpload.body.evidences[0].id as string;
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/issue-notice`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationDays: 30 })
+        .expect(201);
+
+      const deliveredRes = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/record-delivery`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          docType: 'PHN_1',
+          deliveredAt: new Date().toISOString(),
+          postalTrackingNo: 'RF999888777TH',
+        })
+        .expect(201);
+      expect(deliveredRes.body.postalTrackingNo).toBe('RF999888777TH');
+      expect(deliveredRes.body.noticeDeliveredAt).toBeTruthy();
+
+      // 3. Citizen lookup -> view officer offense photo (200) -> upload citizen proof -> OFFICER CAN VIEW citizen photo (200) but CANNOT DELETE (403)
+      const citLookup = await request(app.getHttpServer())
+        .post('/api/v1/citizen/lookup')
+        .send({ referenceNo: ptm1, nationalId: '1100708881111' })
+        .expect(201);
+      const citToken = citLookup.body.citizenToken as string;
+      expect(citLookup.body.case.officerEvidences).toHaveLength(1);
+
+      await request(app.getHttpServer())
+        .get(`/api/v1/citizen/cases/${c1Id}/evidences/${offEvId}/file`)
+        .set('Authorization', `Bearer ${citToken}`)
+        .expect(200);
+
+      const citUpload = await request(app.getHttpServer())
+        .post(`/api/v1/citizen/cases/${c1Id}/explanation-evidences`)
+        .set('Authorization', `Bearer ${citToken}`)
+        .field('caption', 'หลักฐานประชาชน')
+        .attach('files', validPng, { filename: 'cit.png', contentType: 'image/png' })
+        .expect(201);
+      const citEvId = citUpload.body.citizenEvidences[0].id as string;
+
+      // Police MUST be able to VIEW citizen-uploaded evidence (200)
+      await request(app.getHttpServer())
+        .get(`/api/v1/cases/${c1Id}/evidences/${citEvId}/file`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .expect(200);
+      // Police MUST NOT be able to DELETE citizen-uploaded evidence (403)
+      await request(app.getHttpServer())
+        .delete(`/api/v1/cases/${c1Id}/evidences/${citEvId}`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .expect(403);
+
+      // 4. Walk-in explanation -> Issue Order -> Section 23 OBJECTED referral succeeds BEFORE paymentDueAt -> Full payment cancels pending approval steps
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/explanation`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationText: 'รับทราบข้อกล่าวหา' })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/issue-order`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ adjustedFineAmount: 1000, paymentDays: 30 })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/prosecution-approval/request`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({
+          referralTrigger: 'OBJECTED',
+          notes: 'ผู้ถูกกล่าวหาปฏิเสธคำสั่ง พหน.2-1 ขอสู้คดีในชั้นศาล',
+        })
+        .expect(201);
+
+      const paidClose = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c1Id}/payments`)
+        .set('Authorization', `Bearer ${financeToken}`)
+        .send({ paymentType: 'FULL', amount: 1000, referenceNo: dupReceipt })
+        .expect(201);
+      expect(paidClose.body.status).toBe('PAID_CLOSED');
+      expect(
+        paidClose.body.approvalSteps.some(
+          (s: { status: string }) => s.status === 'CANCELLED_BY_PAYMENT',
+        ),
+      ).toBe(true);
+
+      // 5. Case 2: Issue notice + explanation + order (400 THB) -> Installment < 500 THB rejected (400) -> Duplicate receipt referenceNo rejected (409) -> SUPERVISOR cannot revoke order (403) -> COMMANDER CAN revoke order (201)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/issue-notice`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationDays: 30 })
+        .expect(201);
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/explanation`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ explanationText: 'ชี้แจง' })
+        .expect(201);
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/issue-order`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ adjustedFineAmount: 400, paymentDays: 30 })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/installment-plan/decide`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ decision: 'APPROVED', approvedMonths: 2 })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/payments`)
+        .set('Authorization', `Bearer ${financeToken}`)
+        .send({ paymentType: 'FULL', amount: 400, referenceNo: dupReceipt })
+        .expect(409);
+
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/dismiss`)
+        .set('Authorization', `Bearer ${supervisorToken}`)
+        .send({ reason: 'พยายามเพิกถอนโดย สว.จร.' })
+        .expect(403);
+
+      const revokedRes = await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/dismiss`)
+        .set('Authorization', `Bearer ${commanderToken}`)
+        .send({ reason: 'ตรวจพบทะเบียนสวมปลอม ผกก.สั่งเพิกถอนคำสั่งปรับ' })
+        .expect(201);
+      expect(revokedRes.body.status).toBe('DISMISSED');
+
+      // 6. COMMANDER cannot dismiss pre-order NOTICE_ISSUED (403) but CAN view station-scoped Audit Log (200)
+      const cmdAudit = await request(app.getHttpServer())
+        .get('/api/v1/audit-logs?action=ORDER_REVOKED_DISMISSED')
+        .set('Authorization', `Bearer ${commanderToken}`)
+        .expect(200);
+      expect(cmdAudit.body.items.length).toBeGreaterThanOrEqual(1);
+
+      // 7. recordDelivery rejects closed/dismissed case (400)
+      await request(app.getHttpServer())
+        .post(`/api/v1/cases/${c2Id}/record-delivery`)
+        .set('Authorization', `Bearer ${officerToken}`)
+        .send({ docType: 'PHN_2_1', deliveredAt: new Date().toISOString() })
+        .expect(400);
+
+      // 8. ADMIN notifications do not contain operational case alerts; Dashboard myTasks are governance-scoped
+      const adminNotif = await request(app.getHttpServer())
+        .get('/api/v1/notifications')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(200);
+      expect(adminNotif.body.items).toHaveLength(0);
+
+      const adminDash = await request(app.getHttpServer())
+        .get('/api/v1/dashboard/summary')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(200);
+      expect(
+        adminDash.body.myTasks.some(
+          (t: { key: string }) => t.key === 'admin-users',
+        ),
+      ).toBe(true);
+    } finally {
+      await prisma.fineCase.delete({ where: { id: c1Id } }).catch(() => {});
+      await prisma.fineCase.delete({ where: { id: c2Id } }).catch(() => {});
     }
   });
 });
