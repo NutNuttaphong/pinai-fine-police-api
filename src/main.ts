@@ -24,8 +24,12 @@ async function bootstrap() {
   app.use(helmet());
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
   app.setGlobalPrefix('api/v1');
+  const corsOrigins = (process.env.CORS_ORIGIN || 'http://localhost:5173')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
   app.enableCors({
-    origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+    origin: corsOrigins.length === 1 ? corsOrigins[0] : corsOrigins,
     credentials: true,
   });
 
